@@ -1,0 +1,25 @@
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+}
+
+http://localhost:8080 {
+	redir https://localhost:8443{uri} 308
+}
+
+https://localhost:8443 {
+	tls internal
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+	reverse_proxy frontend:3000 {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 180s
+		}
+	}
+}

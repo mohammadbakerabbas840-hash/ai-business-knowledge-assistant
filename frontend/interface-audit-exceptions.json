@@ -1,0 +1,37 @@
+[
+  {
+    "file": "spreadsheet-workspace.tsx",
+    "text": "Total Revenue by Department",
+    "reason": "Executable example uses the English spreadsheet query grammar and literal fixture column names."
+  },
+  {
+    "file": "spreadsheet-workspace.tsx",
+    "text": "Total Revenue by Team, Region where Currency = \"USD\" AND Revenue &gt; 0",
+    "reason": "Executable example uses the English spreadsheet query grammar and literal fixture column names."
+  },
+  {
+    "file": "spreadsheet-workspace.tsx",
+    "text": "Pivot",
+    "reason": "Executable example uses the English spreadsheet query grammar and literal fixture column names."
+  },
+  {
+    "file": "spreadsheet-workspace.tsx",
+    "text": "Top 5 by total Revenue by Team",
+    "reason": "Executable example uses the English spreadsheet query grammar and literal fixture column names."
+  },
+  {
+    "file": "spreadsheet-workspace.tsx",
+    "text": "Compare sheets \"January\" and \"February\" using total Revenue",
+    "reason": "Executable example uses the English spreadsheet query grammar and literal fixture column names."
+  },
+  {
+    "file": "page.tsx",
+    "text": "English",
+    "reason": "Language endonym displayed in its own language."
+  },
+  {
+    "file": "page.tsx",
+    "text": "Ctrl K",
+    "reason": "Platform keyboard shortcut notation is preserved."
+  }
+]

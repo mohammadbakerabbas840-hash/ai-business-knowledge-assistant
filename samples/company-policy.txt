@@ -1,0 +1,10 @@
+Example Company — Employee Handbook
+
+This is fictional sample data for development.
+
+Annual leave: Full-time employees receive 20 paid days of annual leave per year.
+Remote work: Employees may work remotely two days per week with manager approval.
+Expenses: Submit receipts within 30 days. Expenses above USD 250 require prior approval.
+Support hours: The internal IT team is available Monday through Friday, 09:00–17:00.
+
+الإجازة السنوية: يحصل الموظفون بدوام كامل على 20 يومًا من الإجازة السنوية المدفوعة.

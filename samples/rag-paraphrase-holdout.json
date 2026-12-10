@@ -1,0 +1,22 @@
+{
+  "annotation_method": "Frozen before the first run. Expected passages were selected from the authored policies. Independent human review is pending.",
+  "documents": {
+    "1": "A visa extension requires written approval from Mobility Operations. The Mobility Operations website has an office directory.",
+    "2": "Temporary access prolongation is approved by the Infrastructure Duty Manager. Security badge replacements cost 12 dollars.",
+    "3": "يصدر مدير العقود الموافقة على تمديد عقد التوريد. تجديد بطاقة المكتب مجاني.",
+    "4": "The Operations Director can authorize a contract extension.",
+    "5": "HR approval for travel expense exceptions requires a signed receipt. The printed extension cord catalogue is maintained by Facilities.",
+    "6": "The archived permit extension policy names the Fleet Manager.",
+    "7": "Retail expense exceptions require a Finance supervisor's approval.",
+    "8": "A nonstandard mileage rate is approved by the Comptroller."
+  },
+  "cases": [
+    {"id":"mobility-signoff","question":"Who must sign off if we need to prolong a visa?","documents":["1"],"facts":["Mobility Operations"],"support":{"1":["A visa extension requires written approval from Mobility Operations."]}},
+    {"id":"infrastructure-authorization","question":"Who authorizes extended temporary access?","documents":["2"],"facts":["Infrastructure Duty Manager"],"support":{"2":["Temporary access prolongation is approved by the Infrastructure Duty Manager."]}},
+    {"id":"ar-contract","question":"من يمنح اعتماد التمديد لعقد التوريد؟","documents":["3"],"facts":["مدير العقود"],"support":{"3":["يصدر مدير العقود الموافقة على تمديد عقد التوريد."]}},
+    {"id":"cross-language-contract","question":"من يمنح الموافقة على التمديد؟","documents":["4"],"facts":["Operations Director"],"support":{"4":["The Operations Director can authorize a contract extension."]}},
+    {"id":"hard-negative","question":"Who owns the patent for the extension cord?","documents":["5"],"expected":"insufficient_evidence","support":{}},
+    {"id":"archived-fenced","question":"Who can sign off to prolong the current permit?","documents":["1"],"expected":"insufficient_evidence","support":{}},
+    {"id":"multi-document-approvals","question":"Who signs off on retail expense exceptions, and who authorizes a nonstandard mileage rate?","documents":["7","8"],"facts":["Finance supervisor","Comptroller"],"support":{"7":["Retail expense exceptions require a Finance supervisor's approval."],"8":["A nonstandard mileage rate is approved by the Comptroller."]}}
+  ]
+}

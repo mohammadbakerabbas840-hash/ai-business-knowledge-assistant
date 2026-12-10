@@ -1,0 +1,101 @@
+name: Local stack checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  synthetic-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          extensions: pdo_sqlite, mbstring
+          coverage: none
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-ara
+          composer install --working-dir=backend --no-interaction --prefer-dist
+          python -m pip install -r ai-service/requirements.lock.txt
+          npm --prefix frontend ci
+      - name: Setup local fixture environment
+        run: |
+          python scripts/configure_local.py
+          cd backend
+          php artisan key:generate --no-interaction
+          php artisan migrate --no-interaction
+      - name: Unit and service integration tests
+        run: |
+          (cd backend && php artisan test --compact)
+          python -m pytest -q ai-service scripts/test_local_backup.py scripts/test_benchmark.py
+          npm --prefix frontend run build
+          mkdir -p artifacts
+          node frontend/interface-audit.mjs > artifacts/interface-audit.json
+      - name: Local evaluation and regression gate
+        run: |
+          python scripts/benchmark.py --split development --output artifacts --gate
+          python scripts/benchmark.py --split held-out --output artifacts --gate
+          python scripts/benchmark_corrective.py --output artifacts/corrective
+      - name: End-to-end smoke test
+        run: |
+          (cd ai-service && exec python -m uvicorn main:app --host 127.0.0.1 --port 8001) &
+          (cd backend && exec php -d upload_max_filesize=10M -d post_max_size=12M artisan serve --host=127.0.0.1 --port=8000) &
+          (cd backend && exec php artisan queue:work --timeout=330 --tries=1) &
+          (cd frontend && exec npm run start) &
+          trap 'jobs -pr | xargs -r kill' EXIT
+          for url in http://127.0.0.1:8001/health http://127.0.0.1:8000/up http://127.0.0.1:3000; do
+            curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 "$url" >/dev/null
+          done
+          python scripts/evaluate.py
+          python scripts/evaluate_organizations.py
+          python scripts/load_local_readiness.py
+      - name: Dependency advisory checks
+        run: |
+          composer audit --locked --working-dir=backend
+          npm --prefix frontend audit --audit-level=high
+          python -m pip install pip-audit==2.10.1
+          python -m pip_audit --no-deps --disable-pip -r ai-service/requirements.lock.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: synthetic-evaluation
+          path: artifacts/
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: knowledge-smoke
+      AI_MODE: local
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and start synthetic PostgreSQL stack
+        run: |
+          {
+            printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)"
+            printf 'AI_SERVICE_TOKEN=%s\n' "$(openssl rand -hex 32)"
+            printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
+      - name: Verify Compose, isolated parser, and workspace permissions
+        run: |
+          docker compose config --quiet
+          docker compose up --build --wait --wait-timeout 120
+          curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:3000 >/dev/null
+          python3 scripts/evaluate.py
+          python3 scripts/evaluate_organizations.py
+      - name: Remove synthetic stack
+        if: always()
+        run: docker compose down --volumes

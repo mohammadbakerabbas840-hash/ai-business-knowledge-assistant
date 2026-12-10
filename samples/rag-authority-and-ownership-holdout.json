@@ -1,0 +1,21 @@
+{
+  "annotation_method": "Frozen before running the relation-matching changes. Synthetic expected evidence was selected from the authored records. Independent review is pending.",
+  "documents": {
+    "1": "The dispatch lead may authorize an extension of the parcel pickup window. The floor supervisor may adjust staffing levels.",
+    "2": "يعتمد المدير الإقليمي تمديد حجز المستودع. يتولى قسم الاستقبال إصدار البطاقات.",
+    "3": "The regional director may authorize a temporary extension of the training term. The safety lead may approve an extension of the equipment booking.",
+    "4": "The incident response manual was written by Dana. Finance must approve incidental expenses.",
+    "5": "The patent for the foldable desk is owned by Cedar Manufacturing. The lift motor catalogue is maintained by Maintenance.",
+    "6": "The lift motor is supplied by Northside Parts. The patent for the folding pallet is owned by Pine Manufacturing.",
+    "10": "The Board can authorize an extension of the credit facility."
+  },
+  "cases": [
+    {"id":"implicit-ar-en","question":"من يوافق على التمديد؟","documents":["1"],"facts":["dispatch lead"],"support":{"1":["The dispatch lead may authorize an extension of the parcel pickup window."]}},
+    {"id":"implicit-en-ar","question":"Who can approve the extension?","documents":["2"],"facts":["المدير الإقليمي"],"support":{"2":["يعتمد المدير الإقليمي تمديد حجز المستودع."]}},
+    {"id":"multiple-extension-clauses","question":"Who can authorize the extension?","documents":["3"],"expected":"insufficient_evidence","support":{}},
+    {"id":"approval-without-extension","question":"Who approves the extension?","documents":["4"],"expected":"insufficient_evidence","support":{}},
+    {"id":"direct-patent-owner","question":"Who owns the patent for the foldable desk?","documents":["5"],"facts":["Cedar Manufacturing"],"support":{"5":["The patent for the foldable desk is owned by Cedar Manufacturing."]}},
+    {"id":"same-document-unrelated-ownership","question":"Who owns the patent for the lift motor?","documents":["6"],"expected":"insufficient_evidence","support":{}},
+    {"id":"excluded-document","question":"Who approves the extension?","documents":["1","10"],"expected":"denied","support":{}}
+  ]
+}

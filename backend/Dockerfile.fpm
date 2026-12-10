@@ -1,0 +1,11 @@
+FROM php:8.5-fpm
+RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev unzip \
+    && docker-php-ext-install pdo_pgsql pcntl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+WORKDIR /app
+COPY . .
+RUN composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader \
+    && printf 'upload_max_filesize=10M\npost_max_size=12M\noutput_buffering=0\nzlib.output_compression=0\nexpose_php=Off\n' > "$PHP_INI_DIR/conf.d/knowledge.ini" \
+    && chown -R www-data:www-data storage bootstrap/cache
+COPY production-pool.conf /usr/local/etc/php-fpm.d/zzz-knowledge.conf

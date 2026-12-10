@@ -1,0 +1,9 @@
+.env*
+**/.env*
+*.env
+**/*.env*
+**/secrets.toml
+.next
+.next-*
+next-env.d.ts
+node_modules

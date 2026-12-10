@@ -1,0 +1,50 @@
+services:
+  php:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.fpm
+    environment:
+      APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: ${APP_URL:-http://127.0.0.1:3000}
+      LOG_CHANNEL: stderr
+      DB_CONNECTION: pgsql
+      DB_HOST: database
+      DB_DATABASE: knowledge
+      DB_USERNAME: knowledge
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      QUEUE_CONNECTION: database
+      DB_QUEUE_RETRY_AFTER: "360"
+      AI_SERVICE_URL: http://ai:8001
+      AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Set AI_SERVICE_TOKEN in .env}
+    volumes:
+      - uploads:/app/storage/app/private
+    depends_on:
+      database:
+        condition: service_healthy
+      ai:
+        condition: service_healthy
+    command: ["sh", "-ec", "chown www-data:www-data /app/storage/app/private && su -s /bin/sh www-data -c 'php artisan migrate --force --no-interaction' && exec php-fpm"]
+    restart: unless-stopped
+    stop_signal: SIGQUIT
+    stop_grace_period: 180s
+  api:
+    build: !reset null
+    image: docker.io/library/nginx@sha256:15306c4d74667b1bc983f3683fd35331b2eceb1325c860df6905b568b3a0ebbb
+    environment: !reset {}
+    volumes: !override
+      - ./scripts/runtime.nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on: !override
+      php:
+        condition: service_started
+    command: ["nginx", "-g", "daemon off;"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8000/api/readiness"]
+      timeout: 6s
+    restart: unless-stopped
+  worker:
+    user: www-data
+    stop_grace_period: 340s
+  scheduler:
+    user: www-data

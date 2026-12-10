@@ -1,0 +1,144 @@
+services:
+  database:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: knowledge
+      POSTGRES_USER: knowledge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowledge"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  parser:
+    build: ./ai-service
+    command: ["python", "-m", "uvicorn", "parser_api:app", "--uds", "/run/knowledge-parser/parser.sock", "--limit-concurrency", "8", "--no-access-log"]
+    environment:
+      OCR_PDFTOPPM: /usr/bin/pdftoppm
+      OCR_TESSERACT: /usr/bin/tesseract
+      OCR_LANGUAGES: ${OCR_LANGUAGES:-eng+ara}
+      PYTHONDONTWRITEBYTECODE: "1"
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=96m
+    pids_limit: 80
+    mem_limit: 1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - parser-socket:/run/knowledge-parser
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; c=httpx.Client(transport=httpx.HTTPTransport(uds='/run/knowledge-parser/parser.sock')); c.get('http://parser/health', timeout=2).raise_for_status()"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+  ai:
+    build: ./ai-service
+    environment:
+      AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Set AI_SERVICE_TOKEN in .env}
+      AI_MODE: ${AI_MODE:-local}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+      OPENAI_MODELS: ${OPENAI_MODELS:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
+      GEMINI_MODELS: ${GEMINI_MODELS:-}
+      AI_GENERATION_PROVIDER: ${AI_GENERATION_PROVIDER:-openai}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      RAG_CORRECTIVE_ENABLED: ${RAG_CORRECTIVE_ENABLED:-false}
+      RAG_CORRECTIVE_MAX_ROWS: ${RAG_CORRECTIVE_MAX_ROWS:-1000}
+      RAG_CORRECTIVE_BUDGET_MS: ${RAG_CORRECTIVE_BUDGET_MS:-100}
+      REQUIRE_MALWARE_SCAN: ${REQUIRE_MALWARE_SCAN:-false}
+      CLAMD_HOST: ${CLAMD_HOST:-}
+      CLAMD_PORT: ${CLAMD_PORT:-3310}
+      OCR_LANGUAGES: ${OCR_LANGUAGES:-eng+ara}
+      PARSER_SOCKET: /run/knowledge-parser/parser.sock
+      PYTHONDONTWRITEBYTECODE: "1"
+    read_only: true
+    tmpfs:
+      - /tmp:size=96m
+    pids_limit: 80
+    mem_limit: 1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - index:/app/data
+      - parser-socket:/run/knowledge-parser:ro
+    depends_on:
+      parser:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; request = urllib.request.Request('http://127.0.0.1:8001/ready', headers={'X-Service-Token': os.environ['AI_SERVICE_TOKEN']}); urllib.request.urlopen(request, timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+  api:
+    build: ./backend
+    environment: &api-env
+      APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: http://localhost:3000
+      LOG_CHANNEL: stderr
+      DB_CONNECTION: pgsql
+      DB_HOST: database
+      DB_DATABASE: knowledge
+      DB_USERNAME: knowledge
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      QUEUE_CONNECTION: database
+      DB_QUEUE_RETRY_AFTER: "360"
+      AI_SERVICE_URL: http://ai:8001
+      AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Set AI_SERVICE_TOKEN in .env}
+    volumes:
+      - uploads:/app/storage/app/private
+    depends_on:
+      database:
+        condition: service_healthy
+      ai:
+        condition: service_healthy
+    command: ["sh", "-c", "php artisan migrate --force --no-interaction && exec php artisan serve --host=0.0.0.0 --port=8000"]
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8000/api/readiness') === false ? 1 : 0);"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    environment: *api-env
+    volumes:
+      - uploads:/app/storage/app/private
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["php", "artisan", "queue:work", "--tries=1", "--timeout=330", "--no-interaction"]
+  scheduler:
+    build: ./backend
+    environment:
+      <<: *api-env
+      AI_SERVICE_TOKEN: ""
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["php", "artisan", "schedule:work", "--no-interaction"]
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  database:
+  uploads:
+  index:
+  parser-socket:

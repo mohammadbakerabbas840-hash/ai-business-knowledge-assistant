@@ -1,0 +1,19 @@
+{
+  "annotation_method": "Synthetic corpus frozen before execution. Evidence selected from the written policies. No independent review has been completed.",
+  "documents": {
+    "1": "The compliance lead may authorize an extension of a work permit. Nobody may extend a training registration in this office.",
+    "2": "توافق مديرة المشتريات على تمديد أمر الشراء. يرسل المورد فاتورة إلى المحاسبة.",
+    "3": "يُحفظ تصريح العمل في السجل الإلكتروني. توافق إدارة العقارات على تمديد عقد الإيجار.",
+    "4": "The quality team maintains the calibration certificate. The Operations Director can approve an extension of a vehicle permit.",
+    "5": "The northern warehouse permits a purchase order extension approved by Finance. The southern warehouse permits a purchase order extension approved by Procurement.",
+    "10": "A confidential purchase order extension is approved by the Board."
+  },
+  "cases": [
+    {"id":"permit-ar-en","question":"من يوافق على تمديد تصريح العمل؟","documents":["1"],"facts":["compliance lead"],"support":{"1":["The compliance lead may authorize an extension of a work permit."]}},
+    {"id":"purchase-en-ar","question":"Who approves a purchase order extension?","documents":["2"],"facts":["مديرة المشتريات"],"support":{"2":["توافق مديرة المشتريات على تمديد أمر الشراء."]}},
+    {"id":"wrong-ar-item","question":"Who can approve an extension of a work permit?","documents":["3"],"expected":"insufficient_evidence","support":{}},
+    {"id":"wrong-en-item","question":"من يوافق على تمديد شهادة المعايرة؟","documents":["4"],"expected":"insufficient_evidence","support":{}},
+    {"id":"two-policy-scopes","question":"Who approves a purchase order extension in each warehouse?","documents":["5"],"facts":["Finance","Procurement"],"support":{"5":["The northern warehouse permits a purchase order extension approved by Finance.","The southern warehouse permits a purchase order extension approved by Procurement."]}},
+    {"id":"restricted","question":"Who approves a purchase order extension?","documents":["2","10"],"expected":"denied","support":{}}
+  ]
+}

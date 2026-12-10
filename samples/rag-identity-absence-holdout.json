@@ -1,0 +1,16 @@
+{
+  "documents": {
+    "1": "Beacon Terminal Company Handbook. The terminal safety lead is Noor Ali. The depot security coordinator is Mina Omar. The director of finance is Rowan Park.",
+    "2": "دليل شركة الميناء. مدير السلامة هو سامر خليل. مسؤولة الأمن هي مريم عباس. مدير المشتريات هو خالد سالم.",
+    "10": "The terminal security director is Morgan Lee."
+  },
+  "cases": [
+    {"id": "scope-and-partial-role", "question": "Who is the terminal security director?", "documents": ["1"], "support": {}, "expected": "insufficient_evidence"},
+    {"id": "possessive-scope", "question": "Who is Beacon Terminal Company's insurance broker?", "documents": ["1"], "support": {}, "expected": "insufficient_evidence"},
+    {"id": "wrong-role-modifier", "question": "Who is the overnight safety lead?", "documents": ["1"], "support": {}, "expected": "insufficient_evidence"},
+    {"id": "cross-clause-title", "question": "Who is the finance coordinator?", "documents": ["1"], "support": {}, "expected": "insufficient_evidence"},
+    {"id": "arabic-partial-title", "question": "من هو مدير الأمن في الشركة؟", "documents": ["2"], "support": {}, "expected": "insufficient_evidence"},
+    {"id": "arabic-missing-role", "question": "من هي مسؤولة التأمين في شركة الميناء؟", "documents": ["2"], "support": {}, "expected": "insufficient_evidence"},
+    {"id": "other-tenant", "question": "Who is the terminal security director?", "documents": ["1", "10"], "support": {}, "expected": "denied"}
+  ]
+}

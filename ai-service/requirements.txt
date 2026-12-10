@@ -1,0 +1,14 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+httpx>=0.28,<1
+anyio>=4,<5
+python-multipart>=0.0.20,<1
+pypdf>=5,<7
+python-docx>=1.1,<2
+python-dotenv>=1,<2
+openpyxl==3.1.5
+defusedxml==0.7.1
+pytest>=8,<10
+reportlab==4.4.10
+arabic-reshaper==3.0.0
+python-bidi==0.6.12

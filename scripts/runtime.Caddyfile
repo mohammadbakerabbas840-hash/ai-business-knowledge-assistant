@@ -1,0 +1,25 @@
+{
+	admin off
+	auto_https off
+}
+
+:8000 {
+	@laravel path /up /api/*
+	handle @laravel {
+		request_body {
+			max_size 12MB
+		}
+		rewrite * /index.php
+		reverse_proxy php:9000 {
+			flush_interval 1ms
+			transport fastcgi {
+				root /app/public
+				split .php
+				dial_timeout 3s
+				read_timeout 178s
+				write_timeout 15s
+			}
+		}
+	}
+	respond 404
+}

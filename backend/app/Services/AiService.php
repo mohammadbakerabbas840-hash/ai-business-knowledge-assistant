@@ -1,0 +1,333 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\BusinessReport;
+use App\Models\Document;
+use App\Models\Organization;
+use Generator;
+use GuzzleHttp\Psr7\Utils;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
+use RuntimeException;
+
+class AiService
+{
+    public const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+    public const LOCAL_MODEL = 'local-excerpts';
+
+    private function client(): PendingRequest
+    {
+        return Http::baseUrl(config('ai.url'))->acceptJson()
+            ->withHeaders([
+                'X-Service-Token' => config('ai.token'),
+                'X-Request-Id' => request()->attributes->get('request_id') ?? (string) Str::uuid(),
+            ])
+            ->connectTimeout(5)->timeout(300);
+    }
+
+    public function isReady(): bool
+    {
+        return $this->client()->connectTimeout(2)->timeout(5)->get('/ready')->successful();
+    }
+
+    /** @param list<string> $documentIds */
+    public function indexStatus(string $owner, array $documentIds): array
+    {
+        $documents = $this->client()->timeout(10)->post('/index/status', [
+            'owner_id' => $owner, 'document_ids' => $documentIds,
+        ])->throw()->json('documents');
+        if (! is_array($documents)) {
+            throw new RuntimeException('Invalid index status response.');
+        }
+
+        return $documents;
+    }
+
+    public function renderReport(BusinessReport $draft): string
+    {
+        $response = $this->client()->timeout(12)->post('/reports/docx', [
+            'title' => $draft->title, 'body' => $draft->body,
+            'edited' => $draft->edited_at !== null, 'sources' => $draft->sources,
+        ])->throw();
+        $content = $response->body();
+        abort_unless(str_starts_with($response->header('Content-Type'), self::DOCX)
+            && strlen($content) <= 1_000_000 && str_starts_with($content, "PK\x03\x04"), 502);
+
+        return $content;
+    }
+
+    public function ingest(Document $document): array
+    {
+        $stream = Storage::disk('local')->readStream($document->path);
+        if (! is_resource($stream)) {
+            throw new RuntimeException('Stored upload is unavailable.');
+        }
+        try {
+            $owner = Workspace::indexNamespace($document->user_id, $document->organization_id);
+
+            return $this->client()->withHeaders($this->providerPolicy($owner))->attach('file', $stream, $document->name)
+                ->post('/documents', [
+                    'owner_id' => $owner, 'document_id' => (string) $document->id,
+                    'generation' => (string) $document->index_generation,
+                ])
+                ->throw()->json();
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+    }
+
+    public function analyzeSpreadsheet(Document $document, array $options): array
+    {
+        $stream = Storage::disk('local')->readStream($document->path);
+        abort_unless(is_resource($stream), 409, __('The spreadsheet is unavailable.'));
+        try {
+            $result = $this->client()->timeout(55)->attach('file', $stream, $document->name)
+                ->post('/spreadsheet-analysis', array_filter($options, fn ($value) => $value !== null))->throw()->json();
+            abort_unless(is_array($result) && isset($result['sheet'], $result['columns'], $result['rows']), 502);
+
+            return $result;
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+    }
+
+    private function providerPolicy(string $owner): array
+    {
+        if (! str_starts_with($owner, 'org-')) {
+            return ['X-Allow-Provider' => 'true'];
+        }
+
+        $policy = Organization::query()->find(substr($owner, 4), ['allows_provider_processing', 'provider_model']);
+        $headers = ['X-Allow-Provider' => $policy?->allows_provider_processing ? 'true' : 'false'];
+        if ($policy?->provider_model !== null) {
+            $headers['X-Required-Model'] = $policy->provider_model;
+        }
+
+        return $headers;
+    }
+
+    public function models(): array
+    {
+        return $this->client()->timeout(10)->get('/models')->throw()->json();
+    }
+
+    public function remove(Document $document): void
+    {
+        $owner = Workspace::indexNamespace($document->user_id, $document->organization_id);
+        $this->client()->timeout(15)->delete('/documents/'.$owner.'/'.$document->id)->throw();
+    }
+
+    public function compare(string $owner, array $ids): array
+    {
+        $requested = array_map('strval', $ids);
+        $payload = $this->client()->timeout(15)->post('/compare', [
+            'owner_id' => $owner, 'document_ids' => $requested,
+        ])->throw()->json();
+        abort_unless(is_array($payload), 502);
+        $validator = Validator::make($payload, [
+            'baseline_id' => ['required', 'integer'],
+            'comparisons' => ['required', 'array', 'list', 'size:'.(count($ids) - 1)],
+            'comparisons.*' => ['required', 'array:document_id,counts,changes,omitted_changes'],
+            'comparisons.*.document_id' => ['required', 'integer'],
+            'comparisons.*.counts' => ['required', 'array:added,removed,modified'],
+            'comparisons.*.counts.*' => ['required', 'integer', 'min:0', 'max:1000'],
+            'comparisons.*.omitted_changes' => ['required', 'integer', 'min:0', 'max:1000'],
+            'comparisons.*.changes' => ['present', 'array', 'list', 'max:24'],
+            'comparisons.*.changes.*' => ['required', 'array:kind,before,after,before_count,after_count,numeric_change'],
+            'comparisons.*.changes.*.kind' => ['required', 'in:added,removed,modified'],
+            'comparisons.*.changes.*.numeric_change' => ['present', 'nullable', 'array:before,after,delta'],
+        ]);
+        foreach (['before', 'after'] as $side) {
+            $prefix = 'comparisons.*.changes.*.'.$side;
+            $validator->addRules([
+                $prefix => ['present', 'array', 'list', 'max:2'],
+                $prefix.'_count' => ['required', 'integer', 'min:0', 'max:500'],
+                $prefix.'.*' => ['required', 'array:location,position,text,truncated'],
+                $prefix.'.*.location' => ['required', 'string', 'max:255'],
+                $prefix.'.*.position' => ['required', 'integer', 'min:1', 'max:500'],
+                $prefix.'.*.text' => ['required', 'string', 'max:900'],
+                $prefix.'.*.truncated' => ['required', 'boolean'],
+            ]);
+        }
+        abort_if($validator->fails(), 502);
+        $ordered = [(string) $payload['baseline_id'], ...array_map(
+            fn (array $comparison) => (string) $comparison['document_id'], $payload['comparisons'],
+        )];
+        abort_unless($ordered === $requested, 502);
+        foreach ($payload['comparisons'] as $comparison) {
+            abort_unless(count($comparison['counts']) === 3, 502);
+            foreach ($comparison['changes'] as $change) {
+                if ($change['numeric_change'] !== null) {
+                    foreach (['before', 'after', 'delta'] as $field) {
+                        $value = $change['numeric_change'][$field] ?? null;
+                        abort_unless(is_string($value) && preg_match('/^[+-]?\d{1,20}(?:[.٫]\d{1,9})?$/u', $value), 502);
+                    }
+                }
+            }
+        }
+
+        return ['baseline_id' => $payload['baseline_id'], 'comparisons' => $payload['comparisons']];
+    }
+
+    public function preview(string $owner, int $document, array $options): array
+    {
+        $payload = $this->client()->timeout(10)->post('/preview', [
+            ...$options, 'owner_id' => $owner, 'document_id' => (string) $document,
+        ])->throw()->json();
+        abort_unless(is_array($payload), 502);
+
+        $validator = Validator::make($payload, [
+            'offset' => ['required', 'integer', 'min:0', 'max:10000'],
+            'has_more' => ['required', 'boolean'],
+            'matched_position' => ['present', 'nullable', 'integer', 'min:0', 'max:10000'],
+            'passages' => ['present', 'array', 'list', 'max:8'],
+            'passages.*' => ['required', 'array:position,location,text'],
+            'passages.*.position' => ['required', 'integer', 'min:0', 'max:10000', 'distinct'],
+            'passages.*.location' => ['required', 'string', 'max:255'],
+            'passages.*.text' => ['required', 'string', 'max:4096'],
+        ]);
+        abort_if($validator->fails(), 502);
+
+        return $validator->validated();
+    }
+
+    public function searchPassages(string $owner, array $ids, array $options): array
+    {
+        $payload = $this->client()->withHeaders($this->providerPolicy($owner))->timeout(45)
+            ->post('/search/passages', [
+                ...$options, 'owner_id' => $owner, 'document_ids' => array_map('strval', $ids),
+            ])->throw()->json();
+        abort_unless(is_array($payload), 502);
+        $validator = Validator::make($payload, [
+            'has_more' => ['required', 'boolean'],
+            'passages' => ['present', 'array', 'list', 'max:10'],
+            'passages.*' => ['required', 'array:document_id,position,location,text'],
+            'passages.*.document_id' => ['required', 'integer', 'in:'.implode(',', $ids)],
+            'passages.*.position' => ['required', 'integer', 'min:0', 'max:499'],
+            'passages.*.location' => ['required', 'string', 'max:255'],
+            'passages.*.text' => ['required', 'string', 'max:4096'],
+        ]);
+        abort_if($validator->fails(), 502);
+
+        return $validator->validated();
+    }
+
+    public function chat(string $owner, array $documentIds, string $question, ?string $model = null, array $history = []): array
+    {
+        $payload = $this->client()->withHeaders($this->providerPolicy($owner))->timeout(165)->post('/chat', [
+            'owner_id' => $owner,
+            'document_ids' => array_map('strval', $documentIds),
+            'question' => $question,
+            'model' => $model,
+            'history' => $history,
+        ])->throw()->json();
+
+        return $this->validateAnswer($payload, $documentIds);
+    }
+
+    public function streamChat(string $owner, array $documentIds, string $question, ?string $model, array $history): Generator
+    {
+        $response = $this->client()->withHeaders($this->providerPolicy($owner))
+            ->accept('application/x-ndjson')->withOptions(['stream' => true, 'read_timeout' => 150])
+            ->timeout(165)->post('/chat/stream', [
+                'owner_id' => $owner,
+                'document_ids' => array_map('strval', $documentIds),
+                'question' => $question,
+                'model' => $model,
+                'history' => $history,
+            ]);
+        $body = $response->toPsrResponse()->getBody();
+        $deadline = hrtime(true) + 165_000_000_000;
+        try {
+            abort_if($response->failed(), in_array($response->status(), [403, 422, 504], true) ? $response->status() : 503);
+            abort_unless(str_starts_with($response->header('Content-Type'), 'application/x-ndjson'), 502);
+            $dataEvents = 0;
+            for ($count = 0; $count < 512 && ! $body->eof(); $count++) {
+                abort_if(hrtime(true) >= $deadline, 504);
+                $line = Utils::readLine($body, 131_072);
+                if ($line === '') {
+                    break;
+                }
+                $event = json_decode($line, true);
+                abort_unless(is_array($event), 502);
+                if (($event['type'] ?? null) !== 'heartbeat') {
+                    abort_if(++$dataEvents > 64, 502);
+                }
+                switch ($event['type'] ?? null) {
+                    case 'heartbeat':
+                        yield ['type' => 'heartbeat'];
+                        break;
+                    case 'status':
+                        abort_unless(in_array($event['stage'] ?? null, ['generating', 'verifying'], true), 502);
+                        yield ['type' => 'status', 'stage' => $event['stage']];
+                        break;
+                    case 'claim':
+                        abort_unless(is_string($event['text'] ?? null) && mb_strlen($event['text']) <= 1100, 502);
+                        yield ['type' => 'claim', 'text' => $event['text']];
+                        break;
+                    case 'final':
+                        unset($event['type']);
+                        yield ['type' => 'final', 'answer' => $this->validateAnswer($event, $documentIds)];
+
+                        return;
+                    case 'error':
+                        $status = $event['status'] ?? null;
+                        abort(in_array($status, [403, 422, 504], true) ? $status : 502);
+                    default:
+                        abort(502);
+                }
+            }
+            abort(502);
+        } finally {
+            $body->close();
+        }
+    }
+
+    private function validateAnswer(mixed $payload, array $documentIds): array
+    {
+        abort_unless(is_array($payload), 502);
+        $validator = Validator::make($payload, [
+            'answer' => ['required', 'string', 'max:16000'],
+            'model' => ['required', 'string', 'max:100'],
+            'sources' => ['present', 'array', 'list', 'max:20'],
+            'sources.*' => ['required', 'array'],
+            'sources.*.id' => ['required', 'integer', 'min:1', 'max:20', 'distinct'],
+            'sources.*.document_id' => ['required', 'integer', 'in:'.implode(',', $documentIds)],
+            'sources.*.location' => ['required', 'string', 'max:255'],
+            'sources.*.excerpt' => ['required', 'string', 'max:4096'],
+            'usage' => ['sometimes', 'array'],
+            'usage.prompt_tokens' => ['sometimes', 'integer', 'min:0'],
+            'usage.completion_tokens' => ['sometimes', 'integer', 'min:0'],
+            'usage.total_tokens' => ['sometimes', 'integer', 'min:0'],
+            'routing' => ['sometimes', 'array:intent,reason,outcome,latency_ms'],
+            'routing.intent' => ['required_with:routing', 'in:conversation,knowledge,summarization,comparison,numerical,follow_up,ambiguous,outside_knowledge'],
+            'routing.reason' => ['required_with:routing', 'string', 'max:60', 'regex:/^[a-z_]+$/'],
+            'routing.outcome' => ['required_with:routing', 'in:answered,clarification,documents_required,insufficient_evidence'],
+            'routing.latency_ms' => ['required_with:routing', 'numeric', 'min:0', 'max:10000'],
+        ]);
+        abort_if($validator->fails(), 502);
+        $sources = array_map(fn (array $source) => [
+            'id' => (int) $source['id'],
+            'document_id' => (string) $source['document_id'],
+            'location' => $source['location'],
+            'excerpt' => $source['excerpt'],
+        ], $payload['sources']);
+
+        return [
+            'answer' => $payload['answer'],
+            'model' => $payload['model'],
+            'sources' => $sources,
+            'usage' => (object) array_intersect_key($payload['usage'] ?? [], array_flip(['prompt_tokens', 'completion_tokens', 'total_tokens'])),
+            ...isset($payload['routing']) ? ['routing' => $payload['routing']] : [],
+        ];
+    }
+}

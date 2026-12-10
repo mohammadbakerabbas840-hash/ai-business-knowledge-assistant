@@ -1,0 +1,20 @@
+{
+  "annotation_method": "Synthetic cases written after implementation and before measurement. This fixture has not been independently reviewed.",
+  "documents": {
+    "1": "The standard annual leave allowance is sixteen working days. Any extension requires consent from the People Board. Emergency leave is administered by a different team.",
+    "2": "تصل الإجازة الطارئة إلى ثلاثة أيام. أي تمديد يتطلب موافقة مسؤول شؤون الموظفين.",
+    "3": "Annual leave may last twenty business days. The records supervisor can approve an extension of building access.",
+    "4": "Annual leave may last twenty business days. Emergency leave may last five days. Any extension requires approval from the regional director.",
+    "5": "The Compliance Committee may approve an extension of emergency leave for depot staff.",
+    "6": "The Logistics Director may approve an extension of emergency leave for dispatch staff.",
+    "10": "The Director of Private Operations may approve an extension of emergency leave."
+  },
+  "cases": [
+    {"id":"cross-language-pronoun","question":"Who may authorize an extension of emergency leave?","documents":["2"],"facts":["مسؤول شؤون الموظفين"],"support":{"2":["أي تمديد يتطلب موافقة مسؤول شؤون الموظفين."]}},
+    {"id":"wrong-entity","question":"Who has authority to extend annual leave?","documents":["3"],"expected":"insufficient_evidence","support":{}},
+    {"id":"adjacent-different-scope","question":"Who may approve an extension of annual leave?","documents":["4"],"expected":"insufficient_evidence","support":{}},
+    {"id":"duration-unaffected","question":"How many working days is the standard annual leave allowance?","documents":["1"],"facts":["sixteen"],"support":{"1":["The standard annual leave allowance is sixteen working days."]}},
+    {"id":"two-scopes","question":"Who can approve an extension of emergency leave for depot staff and dispatch staff?","documents":["5","6"],"facts":["Compliance Committee","Logistics Director"],"support":{"5":["The Compliance Committee may approve an extension of emergency leave for depot staff."],"6":["The Logistics Director may approve an extension of emergency leave for dispatch staff."]}},
+    {"id":"restricted","question":"Who may authorize an emergency leave extension?","documents":["5","10"],"expected":"denied","support":{}}
+  ]
+}

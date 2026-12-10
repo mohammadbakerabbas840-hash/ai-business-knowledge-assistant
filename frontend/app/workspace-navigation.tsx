@@ -1,0 +1,24 @@
+import { interfaceCopy, type InterfaceLocale } from './interface-copy';
+
+export type WorkspaceView = 'overview' | 'chat' | 'history' | 'search' | 'documents' | 'comparison' | 'reports' | 'spreadsheet' | 'analytics' | 'feedback' | 'administration' | 'reviews';
+
+const groups: { label: 'workspace' | 'knowledge' | 'management'; links: WorkspaceView[] }[] = [
+  { label: 'workspace', links: ['overview', 'chat', 'history', 'search', 'reviews'] },
+  { label: 'knowledge', links: ['documents', 'comparison', 'reports', 'spreadsheet'] },
+  { label: 'management', links: ['analytics', 'feedback', 'administration'] },
+];
+
+export function WorkspaceNavigation({ view, canReview, organization, onNavigate, busy, locale }: {
+  view: WorkspaceView; canReview: boolean; organization: boolean; onNavigate: (view: WorkspaceView) => void; busy: boolean;
+  locale: InterfaceLocale;
+}) {
+  const copy = interfaceCopy[locale];
+  return <nav className="workspaceNav" aria-label={copy.nav}>
+    {groups.map(group => <section key={group.label} aria-label={copy[group.label]}>
+      <p>{copy[group.label]}</p>
+      {group.links.filter(id => (canReview || !['analytics', 'feedback'].includes(id)) && (organization || id !== 'reviews')).map(id =>
+        <button key={id} type="button" disabled={busy} aria-current={view === id ? 'page' : undefined} onClick={() => onNavigate(id)}>{copy[id]}</button>)}
+    </section>)}
+  </nav>;
+}
+
