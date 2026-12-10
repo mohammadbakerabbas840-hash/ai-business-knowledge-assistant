@@ -1,4 +1,4 @@
-# AI Business Knowledge Assistant
+[# AI Business Knowledge Assistant
 
 A bilingual workspace for asking questions about private documents and inspecting the cited passages behind each answer. The application combines a Next.js interface, a Laravel API and a private FastAPI retrieval service. Local mode runs with synthetic data and requires no paid provider account.
 
@@ -272,3 +272,4 @@ python scripts/local_backup.py restore artifacts/workspace-backup.zip artifacts/
 Restore the application database, knowledge index, and private uploads as one set. Point a separate stack at the restored copies and verify a known citation, document grants, and a reindex before returning it to service. Reconcile access revocations and deletions that happened after the snapshot before admitting users.
 
 The archive contains private documents and excerpts in cleartext. Encrypt it at rest using your approved storage controls, restrict access, and keep secrets backed up separately. Checksums detect damage; they do not authenticate an archive. For PostgreSQL use a coordinated, encrypted database dump and matching index and upload snapshots taken with writes stopped. Rehearse the restore in staging. No verified production restore is recorded. Review and approve the migration and rollback plan before deployment. Never drop the version or publication schema while archived or reviewed data depends on it.
+](https://github.com/mohammadbakerabbas840-hash)
