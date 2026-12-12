@@ -209,7 +209,7 @@ export function WorkspaceReviews({ subject, request, onDiscuss, initialId }: {
           </div>
         </>}
         <h3>{t("Review history")}</h3>
-        <ol>{detail.events.map(event => <li key={event.id}>
+        <ol className="reviewTimeline">{detail.events.map(event => <li key={event.id}>
           {statusLabel(event.action)} · <time>{dateLabel(event.created_at)}</time>
           {event.reviewer_id && ' · ' + t('Reviewer #') + ' ' + number.format(event.reviewer_id)}
           {event.deadline && ' · ' + t('Due') + ' ' + dateLabel(event.deadline)}

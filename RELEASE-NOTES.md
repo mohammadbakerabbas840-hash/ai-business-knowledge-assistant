@@ -5,10 +5,23 @@ Feature development is frozen. This candidate consolidates the tested local appl
 ## User-facing features
 
 - Search private workspace documents and ask questions with cited passages. Local mode uses extractive retrieval. Provider mode uses OpenAI embeddings and supports configured OpenAI and Gemini generation.
+- Choose Default, OpenAI, or Google Gemini in the Home or AI Assistant composer when the workspace allows it. A selection is remembered in the current browser for that account and workspace. You can switch models between messages or regenerate a question with the current selection. Replies show the model used, and usage analytics separate reported generation tokens and estimated costs by provider.
 - Upload and version documents, review revisions, control document access, and share conversations with authorized workspace members.
 - Work in English or Arabic with account-level language preferences, right-to-left layouts, and bilingual document support.
 - Analyze CSV and Excel data using deterministic calculations. Inspect charts, source rows and methodology, then export CSV, XLSX or PDF.
 - Collaborate through discussions, mentions, reviewer assignments and notifications.
+
+## Workspace interaction update
+
+- Open quick navigation with Ctrl+K or Cmd+K. Filter workspace actions and recent conversations locally, then use the arrow keys and Enter to open a result. Use the compact sidebar on larger screens or collapse individual groups.
+- See file types, upload progress, and indexing status beside chat attachments. Jump to the latest message on demand, expand longer replies, and move between citations through the permission-checked preview.
+- Inspect additive spreadsheet pivots as stacked bars, toggle series, open a larger chart with an exact-value table, and filter or page through result rows. Downloads still use the full authorized calculation.
+- Preview edited report text, navigate its Markdown headings and evidence references, expand individual comparison changes, or browse documents as a grid with a folder filter.
+- The workspace uses shared CSS motion and honors the operating system's reduced-motion preference. The spreadsheet workspace loads on demand.
+
+The production build comparison measured 229,726 versus 232,578 gzip bytes for CSS and JavaScript linked by the initial signed-out page. All emitted JS and CSS chunks measured 229,726 versus 238,266 gzip bytes. These measurements compare local builds and cover transfer size.
+
+Release this update by deploying the reviewed frontend revision to the existing Vercel project. The server and database contracts are unchanged. Roll back by deploying the previous known-good frontend revision and checking sign-in, document preview, chat, and spreadsheet access.
 
 ## Runtime and recovery
 

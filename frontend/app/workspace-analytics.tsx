@@ -12,6 +12,8 @@ export type UsageReport = {
   generation_tokens: number | null;
   estimated_generation_cost_microusd: number | null;
   cost_observations: number;
+  providers?: { provider: 'openai' | 'gemini'; requests: number; generation_tokens: number | null;
+    estimated_generation_cost_microusd: number | null; cost_observations: number }[];
   documents: number;
   failed_documents: number;
   conversations: number;
@@ -57,6 +59,17 @@ export function WorkspaceAnalytics({ report, busy, onRange, onExport, onClose }:
     </div>
     <dl className="analyticsMetrics">{metrics.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {report.cost_observations < report.requests && <p className="muted">{t("Cost data is available for")}{' '}{report.cost_observations}{' '}{t("of")}{' '}{report.requests}{' '}{t("recorded requests.")}</p>}
+    {!!report.providers?.length && <div className="spreadsheetTable" tabIndex={0} role="region" aria-label={t('Generation by provider')}>
+      <table><caption>{t('Generation by provider')}</caption><thead><tr>
+        <th scope="col">{t('Provider')}</th><th scope="col">{t('Known generation tokens')}</th>
+        <th scope="col">{t('Estimated known generation cost')}</th><th scope="col">{t('Requests with a cost estimate')}</th>
+      </tr></thead><tbody>{report.providers.map(row => <tr key={row.provider}>
+        <th scope="row">{t(row.provider === 'gemini' ? 'Google Gemini' : 'OpenAI')}</th>
+        <td>{row.generation_tokens === null ? '—' : number.format(row.generation_tokens)}</td>
+        <td>{row.estimated_generation_cost_microusd === null ? '—' : dollars.format(row.estimated_generation_cost_microusd / 1_000_000)}</td>
+        <td>{number.format(row.cost_observations)} / {number.format(row.requests)}</td>
+      </tr>)}</tbody></table>
+    </div>}
     <h3>{t("Daily chat requests")}</h3>
     {report.daily.length ? <ul className="analyticsBars">{report.daily.map(row => <li key={row.day}>
       <span>{formatInterfaceDate(dayFormat, row.day)}</span><meter min={0} max={highest} value={Number(row.requests)}

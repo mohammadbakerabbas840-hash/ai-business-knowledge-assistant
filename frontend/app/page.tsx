@@ -1,9 +1,10 @@
 'use client';
 
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { DocumentPreview, type Preview, type PreviewTarget } from './document-preview';
 import { requestChatStream } from './chat-stream';
-import { SpreadsheetWorkspace, type SpreadsheetResult } from './spreadsheet-workspace';
+import type { SpreadsheetResult } from './spreadsheet-workspace';
 import { ConversationSharing, type SharedThread } from './conversation-sharing';
 import { DiscussionDialog } from './document-discussions';
 import { WorkspaceReviews, type ReviewSubject } from './workspace-reviews';
@@ -14,11 +15,20 @@ import { AnswerFeedback, FeedbackReview, type FeedbackItem } from './feedback';
 import { BusinessReports, type ReportDraft, type ReportSummary } from './business-reports';
 import { WorkspaceSearch, type SearchKind, type SearchRequest, type SearchResults } from './workspace-search';
 import { WorkspaceNavigation, type WorkspaceView } from './workspace-navigation';
-import { ChatComposer, SourcePicker, supportedFiles, type ChatAttachment } from './chat-composer';
+import { ChatComposer, FileMark, SourcePicker, supportedFiles, type ChatAttachment } from './chat-composer';
+import { chatModelOptions, modelProvider, type Model } from './chat-models';
 import { AnswerContent } from './answer-content';
+import { CommandPalette, type PaletteAction } from './command-palette';
 import { interfaceCopy, interfaceFormattingLocale, interfaceLocale, type InterfaceLocale } from './interface-copy';
-import { InterfaceLanguage, translateFeature, translateInterfaceValue } from './interface-language';
+import { InterfaceLanguage, translateFeature, translateInterfaceValue, useFeatureCopy } from './interface-language';
 import type { FeatureCopyKey } from './interface-feature-copy';
+
+const SpreadsheetWorkspace = dynamic(() => import('./spreadsheet-workspace').then(module => module.SpreadsheetWorkspace), {
+  loading: function SpreadsheetLoading() {
+    const { t } = useFeatureCopy();
+    return <p className="loadingSkeleton" role="status"><span className="visuallyHidden">{t('Loading…')}</span></p>;
+  },
+});
 
 type User = { id: number; name: string; email: string; locale?: InterfaceLocale };
 type Organization = { id: string; name: string; role: 'owner' | 'manager' | 'member'; daily_chat_limit?: number | null; allows_provider_processing?: boolean; provider_model?: string | null };
@@ -45,7 +55,6 @@ type Conversation = { id: number; title: string; updated_at?: string };
 type Source = { id: number; document_id: string; name?: string; location: string; excerpt: string };
 type Message = { id?: number; role: string; content: string; sources?: Source[] | null; model?: string; latency_ms?: number; usage?: { total_tokens?: number } };
 type Page<T> = { data: T[]; last_page: number };
-type Model = { id: string; label: string };
 type PendingUpload = { key: string; file: File; progress?: number; error?: string };
 const fileKey = (file: File) => JSON.stringify([file.name, file.size, file.lastModified]);
 const documentPrompts = ['Summarize the selected documents.', 'Extract the key facts from the selected documents.'] satisfies FeatureCopyKey[];
@@ -145,6 +154,12 @@ export default function Workspace() {
   const [notificationOverview, setNotificationOverview] = useState<HTMLDivElement | null>(null);
   const [reportDraft, setReportDraft] = useState<ReportDraft | null>(null);
   const [view, setView] = useState<WorkspaceView>('overview');
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [compactNavigation, setCompactNavigation] = useState(false);
+  const [gridDocuments, setGridDocuments] = useState(false);
+  const [documentFolder, setDocumentFolder] = useState('');
+  const [canJump, setCanJump] = useState(false);
+  const [copiedTurn, setCopiedTurn] = useState<number | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(true);
   const [showChatLibrary, setShowChatLibrary] = useState(false);
   const [chatUploads, setChatUploads] = useState<PendingUpload[]>([]);
@@ -177,8 +192,10 @@ export default function Workspace() {
   const [renaming, setRenaming] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [question, setQuestion] = useState('');
-  const [models, setModels] = useState<Model[]>([]);
+  const [models, setModels] = useState<Model[] | null>(null);
   const [model, setModel] = useState('');
+  const [unavailableModel, setUnavailableModel] = useState('');
+  const [modelCatalogRevision, setModelCatalogRevision] = useState(0);
   const [pendingQuestion, setPendingQuestion] = useState('');
   const [provisional, setProvisional] = useState<string[]>([]);
   const [chatStage, setChatStage] = useState('retrieving');
@@ -222,6 +239,7 @@ export default function Workspace() {
     activeOrganization.current = id;
     setOrganization(id);
     setModel('');
+    setUnavailableModel('');
     setComparison(null);
     setAnalytics(null);
     setFeedback(null);
@@ -233,6 +251,8 @@ export default function Workspace() {
     setChatUploads([]);
     setDocumentSearch('');
     setDocumentStatus('');
+    setDocumentFolder('');
+    setPaletteOpen(false);
     setVersionHistory(null);
     setPreviewTarget(null);
     setDiscussionId(null);
@@ -275,7 +295,7 @@ export default function Workspace() {
     setUser(null);
     switchWorkspace('');
     setOrganizations([]);
-    setModels([]);
+    setModels(null);
     setModel('');
   }
 
@@ -317,13 +337,23 @@ export default function Workspace() {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !requestLock.current
           && !document.querySelector('dialog[open]')) {
         event.preventDefault();
-        setView('search');
-        requestAnimationFrame(() => window.document.getElementById('workspace-search-input')?.focus());
+        setPaletteOpen(true);
       }
     }
     window.addEventListener('keydown', keyboard);
     return () => window.removeEventListener('keydown', keyboard);
   }, [user, navigationOpen]);
+
+  useEffect(() => {
+    if (copiedTurn === null) return;
+    const timeout = window.setTimeout(() => setCopiedTurn(null), 1700);
+    return () => window.clearTimeout(timeout);
+  }, [copiedTurn]);
+
+  useEffect(() => {
+    setCanJump(false);
+    setCopiedTurn(null);
+  }, [conversation, view]);
 
   useEffect(() => {
     if (!token) return;
@@ -337,12 +367,40 @@ export default function Workspace() {
       allPages<KnowledgeBase>('/knowledge-bases', token, organization).then(commit(setBases)).catch(commit(report)),
     ]).then(() => commit(setLibraryLoading)(false));
     api<Organization[]>('/organizations', token).then(commit(setOrganizations)).catch(commit(report));
-    api<Model[]>('/models', token).then(commit(setModels)).catch(commit(report));
     api<Page<ReportSummary>>('/reports', token, 'GET', undefined, organization)
       .then(result => commit(setRecentReports)(result.data.slice(0, 4)))
       .catch(reason => { if (reason instanceof Error && 'status' in reason && reason.status === 401) commit(report)(reason); });
     return () => { mounted = false; };
   }, [token, organization]);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    api<Model[]>('/models', token).then(options => {
+      if (active && activeToken.current === token) setModels(options);
+    }).catch(reason => {
+      if (!active || activeToken.current !== token) return;
+      setModels([]);
+      if (reason instanceof Error && 'status' in reason && reason.status === 401) report(reason);
+    });
+    return () => { active = false; };
+  }, [token, modelCatalogRevision]);
+
+  const modelPreferenceKey = user ? 'knowledge-model:' + user.id + ':' + (organization || 'personal') : '';
+  useEffect(() => {
+    if (!modelPreferenceKey) return;
+    try { setModel(localStorage.getItem(modelPreferenceKey) ?? ''); }
+    catch { setModel(''); }
+  }, [modelPreferenceKey]);
+
+  function chooseModel(id: string) {
+    setModel(id);
+    if (!modelPreferenceKey) return;
+    try {
+      if (id) localStorage.setItem(modelPreferenceKey, id);
+      else localStorage.removeItem(modelPreferenceKey);
+    } catch { /* The in-memory choice remains available for this session. */ }
+  }
 
   useEffect(() => {
     if (!token) return;
@@ -451,10 +509,19 @@ export default function Workspace() {
   const isUsableSource = (doc: Document) => doc.status === 'ready' && !doc.superseded_at
     && doc.publication_state !== 'draft' && (!doc.expires_on || doc.expires_on >= today);
   const visibleDocuments = documents.filter(doc => (!baseFilter || String(doc.knowledge_base_id) === baseFilter)
+    && (!documentFolder || doc.folder === documentFolder)
     && (!doc.superseded_at || showPrevious || selected.includes(doc.id))
     && (!documentStatus || doc.status === documentStatus)
     && [doc.name, doc.folder, ...(doc.tags ?? [])].some(value => value?.toLocaleLowerCase().includes(documentSearch.trim().toLocaleLowerCase())))
     .sort((a, b) => documentSort === 'name' ? a.name.localeCompare(b.name) : b.id - a.id);
+  const documentFolders = [...new Set(documents.flatMap(doc => doc.folder ? [doc.folder] : []))].sort((a, b) => a.localeCompare(b));
+
+  function openEvidence(sources: NonNullable<Message['sources']>, id: number) {
+    const index = sources.findIndex(item => item.id === id);
+    if (index < 0) return;
+    const entries = sources.map(source => ({ id: Number(source.document_id), location: source.location, excerpt: source.excerpt }));
+    setPreviewTarget({ ...entries[index], related: { entries, index } });
+  }
 
   function requestComparison(ids: string[]) {
     return api<ComparisonReport>('/document-comparisons', token, 'POST', { document_ids: ids }, organization);
@@ -628,7 +695,7 @@ export default function Workspace() {
   }
 
   function sendQuestion(text: string) {
-    if (!text || chatBlocked || requestLock.current) return;
+    if (!text || chatBlocked || modelChoiceBlocked || requestLock.current) return;
     followThread.current = true;
     const fromHome = view === 'overview';
     if (fromHome) {
@@ -640,7 +707,8 @@ export default function Workspace() {
     }
     void run('chat', async () => {
       const controller = new AbortController();
-      const turn = { question: text, document_ids: ready, conversation_id: fromHome ? null : conversation, ...(model ? { model } : {}) };
+      const turn = { question: text, document_ids: ready, conversation_id: fromHome ? null : conversation,
+        ...(selectedModel ? { model: selectedModel } : {}) };
       const signature = JSON.stringify(turn);
       if (retryTurn.current?.signature !== signature) retryTurn.current = { signature, id: crypto.randomUUID() };
       activeChat.current = controller;
@@ -661,7 +729,17 @@ export default function Workspace() {
         retryTurn.current = null;
         setHistoryReload(value => value + 1);
       } catch (reason) {
-        if (!controller.signal.aborted) throw reason;
+        if (!controller.signal.aborted) {
+          const modelUnavailable = reason instanceof Error && 'code' in reason && reason.code === 'provider_model_unavailable';
+          if (modelUnavailable && selectedModel) setUnavailableModel(selectedModel);
+          if (reason instanceof Error && 'status' in reason && (modelUnavailable || [403, 409, 422].includes(Number(reason.status)))) {
+            setModelCatalogRevision(value => value + 1);
+            if (organization) void api<Organization[]>('/organizations', token).then(items => {
+              if (activeToken.current === token && activeOrganization.current === organization) setOrganizations(items);
+            }).catch(() => {});
+          }
+          throw reason;
+        }
         setNotice(t("Generation stopped. You can send the question again."));
       } finally {
         activeChat.current = null;
@@ -695,20 +773,27 @@ export default function Workspace() {
   </main>;
 
   const current = organizations.find(item => item.id === organization);
-  const providerModels = models.filter(option => option.id !== 'local-excerpts');
-  const pinnedModel = providerModels.length > 0 ? current?.provider_model : null;
-  const selectableModels = organization ? models.filter(option => !option.id.startsWith('gemini/')) : models;
+  const catalog = models ?? [];
+  const providerModels = catalog.filter(option => modelProvider(option.id) !== 'local');
+  const selectableModels = chatModelOptions(catalog, organization ? { allowed: !!current?.allows_provider_processing, pinned: current?.provider_model } : undefined)
+    .filter(option => option.id !== unavailableModel);
+  const selectedModel = selectableModels.some(option => option.id === model) ? model : '';
+  const modelChoiceBlocked = model !== '' && !selectedModel;
+  const pinnedModel = current?.provider_model && providerModels.length > 0 && current.allows_provider_processing
+    ? selectableModels.find(option => option.id === current.provider_model) : undefined;
+  const defaultModelLabel = pinnedModel ? t('Default model') + ' · ' + pinnedModel.label : t('Default model');
+  const modelStatus = models === null ? t('Loading models…') : modelChoiceBlocked ? t('The selected model is unavailable. Choose a model or select Default to continue.')
+    : !catalog.length ? t('Model list unavailable. You can still try the default.')
+    : organization && providerModels.length && current && !current.allows_provider_processing ? t('Provider models are disabled for this workspace.')
+    : current?.provider_model && providerModels.length && !pinnedModel ? t('The workspace model is unavailable.') : undefined;
   const mayManage = !organization || current?.role === 'owner' || current?.role === 'manager';
   const memberPath = '/organizations/' + organization + '/members';
   const libraryVisible = view === 'documents';
   const processingUpdates = documents.filter(doc => ['pending', 'processing', 'failed'].includes(doc.status));
-  const modelPicker = pinnedModel ? <span className="model">{t('Workspace model')}{' '}{pinnedModel}</span>
-    : selectableModels.length > 0 && <label className="model">{t('Model')}<select disabled={!!busy} value={model} onChange={event => setModel(event.target.value)}>
-      <option value="">{t('Default')}</option>{selectableModels.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-    </select></label>;
   const removeSource = (id: number) => setSelected(ids => ids.filter(value => value !== id));
   const attachments: ChatAttachment[] = [
-    ...chatUploads.map(item => ({ key: item.key, name: item.file.name,
+    ...chatUploads.map(item => ({ key: item.key, name: item.file.name, bytes: item.file.size,
+      activity: !item.error,
       status: item.error ? t('Upload failed') : item.progress === undefined ? t('Waiting to upload') : t('Uploading…'),
       error: item.error, progress: item.error ? undefined : item.progress,
       remove: () => setChatUploads(items => items.filter(entry => entry.key !== item.key)),
@@ -716,6 +801,8 @@ export default function Workspace() {
     ...selected.map(id => {
       const doc = documents.find(item => item.id === id);
       return { key: 'document-' + id, name: doc?.name ?? t('Document'),
+        activity: doc?.status === 'pending' || doc?.status === 'processing' || busy === 'retry-' + id,
+        ready: doc?.status === 'ready' && isUsableSource(doc),
         status: busy === 'retry-' + id ? t('Retrying…') : doc && (doc.status !== 'ready' || isUsableSource(doc))
           ? documentStatusLabel[doc.status] : t('Unavailable'),
         error: doc?.error ? translateInterfaceValue(locale, doc.error) : undefined,
@@ -725,6 +812,7 @@ export default function Workspace() {
   const composeQuestion = <ChatComposer question={question} input={composer} attachButton={attachButton} busy={!!busy || libraryLoading}
     streaming={busy === 'chat'} blocked={chatBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.') : undefined}
     attachments={attachments} canUpload={mayManage} t={t}
+    models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel }}
     onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={() => setShowChatLibrary(true)}
     onStop={() => activeChat.current?.abort()} />;
   const startPrompt = (prompt: FeatureCopyKey) => {
@@ -741,7 +829,27 @@ export default function Workspace() {
     { icon: '▧', title: 'Generate a report', detail: 'Draft a report from workspace sources.', action: () => navigate('reports') },
     { icon: '⌕', title: 'Search the knowledge base', detail: 'Find documents and conversations.', action: () => navigate('search') },
   ];
-  return <InterfaceLanguage.Provider value={locale}><div className={'workspace productWorkspace' + (!navigationOpen ? ' navigationClosed' : '')}
+  const paletteActions: PaletteAction[] = [
+    ...quickActions.map(item => ({ id: item.title.replace(/ /g, '-'), group: t('Quick actions'), label: t(item.title), icon: item.icon,
+      run: item.title === 'Upload documents' ? () => {
+        if (view === 'overview' || view === 'chat') attachButton.current?.click();
+        else if (view === 'documents') fileInput.current?.click();
+        else navigate('documents');
+      } : item.action })),
+    { id: 'new', group: copy.workspace, label: t('New conversation'), icon: '+', run: newConversation },
+    ...(['documents', 'history', 'administration'] as const).map(id => ({
+      id, group: copy.workspace, label: copy[id], icon: '▤', run: () => navigate(id),
+    })),
+    { id: 'theme', group: copy.workspace, label: copy.darkMode, icon: '◐', run: () => {
+      localStorage.setItem('knowledge-theme', dark ? 'light' : 'dark');
+      setDark(!dark);
+    } },
+    ...(!historySearch ? history.slice(0, 6).map(item => ({
+      id: 'recent-' + item.id, group: t('Recent conversations'), label: item.title, icon: '◷',
+      run: () => void run('history', () => openConversation(item.id)),
+    })) : []),
+  ];
+  return <InterfaceLanguage.Provider value={locale}><div className={'workspace productWorkspace' + (!navigationOpen ? ' navigationClosed' : '') + (compactNavigation ? ' navigationCompact' : '')}
     data-theme={dark ? 'dark' : 'light'}>
     <a className="skipToContent" href="#workspace-heading">{copy.skip}</a>
     <header><div className="headerStart"><button type="button" ref={menuButton} onClick={() => {
@@ -751,7 +859,8 @@ export default function Workspace() {
       });
     }}
       aria-controls="workspace-sidebar" aria-expanded={navigationOpen}>{copy.menu}</button><Brand locale={locale} /></div>
-      <div className="account"><button type="button" disabled={!!busy} onClick={() => navigate('search')}>{copy.search} <kbd dir="ltr">Ctrl K</kbd></button>
+      <div className="account"><button type="button" disabled={!!busy} aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K"
+        onClick={() => setPaletteOpen(true)}>{copy.search} <kbd dir="ltr">Ctrl K</kbd></button>
         <ReviewNotifications key={user.id + ':' + organization} request={requestReview} locale={locale} overviewTarget={notificationOverview}
           onOpen={target => {
             if (requestLock.current) return;
@@ -797,6 +906,8 @@ export default function Workspace() {
       </div>
     </header>
     <aside className="history" id="workspace-sidebar" aria-label={copy.sidebar} hidden={!navigationOpen}>
+      <button type="button" className="sidebarDensity" onClick={() => setCompactNavigation(value => !value)}
+        aria-pressed={compactNavigation} title={t('Compact navigation')} aria-label={t('Compact navigation')}><span aria-hidden="true">◧</span></button>
       <button type="button" className="primary sidebarNew" disabled={!!busy} onClick={newConversation}><span aria-hidden="true">＋</span> {t('New conversation')}</button>
       <label className="workspaceSelect">{copy.workspace}
         <select value={organization} disabled={!!busy} onChange={event => switchWorkspace(event.target.value)}>
@@ -804,7 +915,8 @@ export default function Workspace() {
           {organizations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
-      <WorkspaceNavigation view={view} canReview={mayManage} organization={!!organization} onNavigate={navigate} busy={!!busy} locale={locale} />
+      <WorkspaceNavigation view={view} canReview={mayManage} organization={!!organization} onNavigate={navigate}
+        busy={!!busy} locale={locale} compact={compactNavigation} />
       {!historySearch && history.length > 0 && <section className="sidebarRecent"><h2>{t('Recent conversations')}</h2>
         {history.slice(0, 4).map(item => <button type="button" key={item.id} className="historyItem" disabled={!!busy}
           aria-current={conversation === item.id ? 'true' : undefined} onClick={() => void run('history', () => openConversation(item.id))}>
@@ -818,7 +930,6 @@ export default function Workspace() {
           {!navigationOpen && <button type="button" disabled={!!busy} onClick={newConversation}>{t("New conversation")}</button>}
           {conversation !== null && <button type="button" disabled={!!busy} aria-expanded={renaming}
             onClick={() => setRenaming(value => !value)}>{t("Rename conversation")}</button>}
-          {modelPicker}
         </div>}
       </div>
       {error && <p className="error" role="alert">{error}</p>}
@@ -856,9 +967,12 @@ export default function Workspace() {
           </section>
           <section><h2>{t("Recently uploaded")}</h2>
             {documents.length ? <ul>{[...documents].sort((a, b) => b.id - a.id).filter(item => !item.superseded_at).slice(0, 5).map(item => <li key={item.id}>
-              <span dir="auto">{item.name}</span> <span className={'status ' + item.status}>{documentStatusLabel[item.status]}</span>
+              <FileMark name={item.name} />
+              {item.status === 'ready' ? <button type="button" disabled={!!busy} title={t('Preview document')}
+                onClick={() => setPreviewTarget({ id: item.id })}><bdi>{item.name}</bdi></button> : <bdi>{item.name}</bdi>}
+              <span className={'status ' + item.status}>{documentStatusLabel[item.status]}</span>
             </li>)}</ul> : <p className="muted">{t("Upload a document and wait for it to become ready before asking a question.")}</p>}
-            <button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{t("View documents")}</button>
+          <button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{t("View documents")}</button>
           </section>
           <section><h2>{t('Recent reports')}</h2>
             {(reports ?? recentReports).length > 0 ? <ul>{(reports ?? recentReports).slice(0, 4).map(item => <li key={item.id}>
@@ -912,7 +1026,8 @@ export default function Workspace() {
               const result = await api<Pick<Organization, 'allows_provider_processing' | 'provider_model'>>(
                 '/organizations/' + organization + '/provider-policy', token, 'PUT', policy);
               setOrganizations(items => items.map(item => item.id === organization ? { ...item, ...result } : item));
-              setModel('');
+              chooseModel('');
+              setUnavailableModel('');
             });
           }}>
             <label><input name="allow_provider" type="checkbox" defaultChecked={current.allows_provider_processing} />{t("Allow AI provider processing")}</label>
@@ -978,7 +1093,8 @@ export default function Workspace() {
             <button disabled={!!busy}>{t("Save member")}</button>
           </form>
           {members?.map(member => <div key={member.id} className="member">
-            <span><bdi>{member.name}</bdi> · {memberRoleLabel[member.role]}</span>
+            <span className="memberIdentity"><span className="memberAvatar" aria-hidden="true">{Array.from(member.name.trim())[0]?.toLocaleUpperCase()}</span>
+              <bdi>{member.name}</bdi><span className="status">{memberRoleLabel[member.role]}</span></span>
             {member.role !== 'owner' && <button type="button" disabled={!!busy} onClick={() => void run('remove-member', async () => {
               await api(memberPath + '/' + member.id, token, 'DELETE');
               setMembers(items => items?.filter(item => item.id !== member.id) ?? null);
@@ -1154,6 +1270,7 @@ export default function Workspace() {
         onScroll={event => {
           const thread = event.currentTarget;
           followThread.current = thread.scrollHeight - thread.clientHeight - thread.scrollTop < 72;
+          setCanJump(!followThread.current);
         }}>
         {!messages.length && !pendingQuestion && <div className="welcome">
           <span className="mark large" aria-hidden="true">✦</span><h2>{t('What would you like to explore?')}</h2>
@@ -1168,19 +1285,16 @@ export default function Workspace() {
             <button type="button" onClick={() => navigate('reports')}>{t('Generate a report')}</button>
           </div>
         </div>}
-        {messages.map((message, index) => <article className={'message ' + message.role} key={index}>
+        {messages.map((message, index) => <article className={'message ' + message.role} key={conversation + ':' + index}>
           <strong>{message.role === 'user' ? (t("You")) : (t("Assistant"))}</strong>
           {message.role === 'assistant' ? <AnswerContent text={message.content} citations={message.sources?.map(source => source.id) ?? []}
-            onCitation={id => {
-              const source = message.sources?.find(item => item.id === id);
-              if (source) setPreviewTarget({ id: Number(source.document_id), location: source.location, excerpt: source.excerpt });
-            }} /> : <p dir="auto">{message.content}</p>}
+            onCitation={id => openEvidence(message.sources ?? [], id)} /> : <p dir="auto">{message.content}</p>}
           {message.role === 'assistant' && <button type="button" onClick={async () => {
-            try { await navigator.clipboard.writeText(message.content); setNotice(t("Response copied.")); }
+            try { await navigator.clipboard.writeText(message.content); setCopiedTurn(index); setNotice(t("Response copied.")); }
             catch { setError(t("The clipboard is unavailable in this browser.")); }
-          }}>{t("Copy response")}</button>}
+          }}>{copiedTurn === index ? <><span aria-hidden="true">✓ </span>{t("Copied")}</> : t("Copy response")}</button>}
           {message.role === 'assistant' && index === messages.length - 1 && messages[index - 1]?.role === 'user'
-            && <button type="button" disabled={!!busy || chatBlocked} onClick={() => {
+            && <button type="button" disabled={!!busy || chatBlocked || modelChoiceBlocked} onClick={() => {
               retryTurn.current = null;
               const previous = messages[index - 1].content;
               setQuestion(previous);
@@ -1189,7 +1303,11 @@ export default function Workspace() {
           {message.role === 'user' && <button type="button" disabled={!!busy} onClick={() => {
             setQuestion(message.content); composer.current?.focus();
           }}>{t("Reuse question")}</button>}
-          {message.model && <small>{message.model}{message.latency_ms !== undefined ? ' · ' + (message.latency_ms / 1000).toFixed(2) + ' s' : ''}{message.usage?.total_tokens ? ' · ' + message.usage.total_tokens + (" " + t("generation tokens")) : ''}</small>}
+          {message.role === 'assistant' && message.model && <small className="responseModel">{t('Model used')}{' '}
+            <bdi>{message.model === 'local-excerpts' ? t('Local excerpts') : message.model}</bdi>
+            {message.latency_ms !== undefined ? ' · ' + (message.latency_ms / 1000).toFixed(2) + ' s' : ''}
+            {message.usage?.total_tokens ? ' · ' + numeric.format(message.usage.total_tokens) + (' ' + t('generation tokens')) : ''}
+          </small>}
           {message.role === 'assistant' && message.id !== undefined && conversation !== null && <AnswerFeedback busy={!!busy}
             saved={submittedFeedback.includes(message.id)} onSave={draft => void run('save-feedback', async () => {
               await api('/conversations/' + conversation + '/messages/' + message.id + '/feedback', token, 'PUT', draft, organization);
@@ -1198,19 +1316,34 @@ export default function Workspace() {
           {!!message.sources?.length && <section className="sources" aria-label={t('Supporting evidence')}><h3>{t('Supporting evidence')}</h3>{message.sources.map(source => <details key={source.id}>
             <summary>[{source.id}] {source.name || documents.find(doc => String(doc.id) === source.document_id)?.name || (t("Document") + " ") + source.document_id} · {source.location}</summary>
             <p dir="auto">{source.excerpt}</p>
-            <button type="button" onClick={() => setPreviewTarget({ id: Number(source.document_id), location: source.location, excerpt: source.excerpt })}>{t("Open cited passage")}</button>
+            <button type="button" onClick={async () => {
+              try { await navigator.clipboard.writeText(source.excerpt); setNotice(t('Evidence copied.')); }
+              catch { setError(t('The clipboard is unavailable in this browser.')); }
+            }}>{t('Copy evidence')}</button>
+            <button type="button" onClick={() => openEvidence(message.sources ?? [], source.id)}>{t("Open cited passage")}</button>
           </details>)}</section>}
+          {index === messages.length - 1 && (message.sources?.length ?? 0) > 0 && selected.length > 0 && !pendingQuestion
+            && <div className="followupActions">
+              <button type="button" disabled={!!busy} onClick={() => startPrompt('Extract the key facts from the selected documents.')}>{t('Extract key information')}</button>
+            </div>}
         </article>)}
         {pendingQuestion && <article className="message user"><strong>{t("You")}</strong><p dir="auto">{pendingQuestion}</p></article>}
       {pendingQuestion && <section className="message assistant provisionalAnswer" aria-label={t("Provisional answer")}>
-        <p role="status">{chatStage === 'verifying' ? (t("Verifying the answer and its sources…"))
+        <p role="status" className="activityLabel">{chatStage === 'verifying' ? (t("Verifying the answer and its sources…"))
           : chatStage === 'generating' ? (t("Generating a provisional answer…")) : (t("Finding authorized evidence…"))}</p>
         {provisional.map((claim, index) => <p key={index} dir="auto">{claim}</p>)}
       </section>}
         <div ref={messageEnd} />
       </div>
       {topics.length > 0 && <details className="recentTopics"><summary>{t("Recent topics")}</summary><ul>{topics.map(topic => <li key={topic} dir="auto">{topic}</li>)}</ul></details>}
-      <div className="composerDock">{composeQuestion}<p className="composerDisclaimer">{t('Verify generated answers against their sources.')}</p></div>
+      <div className="composerDock">
+        {canJump && <button type="button" className="jumpToLatest" onClick={() => {
+          followThread.current = true;
+          setCanJump(false);
+          messageEnd.current?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+        }}>{t('Jump to latest')}</button>}
+        {composeQuestion}<p className="composerDisclaimer">{t('Verify generated answers against their sources.')}</p>
+      </div>
       </>}
     {libraryVisible && <section className={'library' + (view === 'documents' ? ' fullLibrary' : ' chatLibrary')} id="document-library" aria-label={t("Document library")}>
       <h2>{t("Document library")}</h2>
@@ -1220,9 +1353,14 @@ export default function Workspace() {
           <option value="">{t("All statuses")}</option><option value="pending">{t("Pending")}</option><option value="processing">{t("Processing")}</option>
           <option value="ready">{t("Ready")}</option><option value="failed">{t("Failed")}</option><option value="deleting">{t("Deleting")}</option>
         </select></label>
+        <button type="button" aria-pressed={gridDocuments} onClick={() => setGridDocuments(value => !value)}>{t("Grid view")}</button>
         <label>{t("Sort")}<select value={documentSort} onChange={event => setDocumentSort(event.target.value === 'name' ? 'name' : 'recent')}>
           <option value="recent">{t("Newest first")}</option><option value="name">{t("Name")}</option>
         </select></label>
+        {documentFolders.length > 0 && <label>{t('Filter by folder')}<select value={documentFolder} onChange={event => setDocumentFolder(event.target.value)}>
+          <option value="">{t('All folders')}</option>
+          {documentFolders.map(folder => <option key={folder} value={folder}>{folder}</option>)}
+        </select></label>}
       </div>
       {bases.length > 0 && <label className="workspaceSelect">{t("Knowledge base")}<select value={baseFilter} disabled={!!busy} onChange={event => { setBaseFilter(event.target.value); setSelected([]); setEditingMetadata(null); }}>
           <option value="">{t("All documents")}</option>
@@ -1273,12 +1411,12 @@ export default function Workspace() {
           const files = Array.from(event.dataTransfer.files);
           if (files.length) upload(files);
         }}><strong>{busy === 'upload' ? (t("Uploading…")) : (t("Choose or drop documents"))}</strong><span>{t("Up to five files, 10 MB each. PDF, DOCX, PPTX, XLSX, CSV, TXT, Markdown.")}</span></button>}
-      {libraryLoading && <p role="status">{t("Loading documents…")}</p>}
+      {libraryLoading && <div className="loadingSkeleton" role="status"><span className="visuallyHidden">{t("Loading documents…")}</span></div>}
       {!libraryLoading && !visibleDocuments.length && <p className="muted">{t("No documents in this view.")}</p>}
       {documents.some(doc => doc.superseded_at) && <label className="restrictUploads">
         <input type="checkbox" checked={showPrevious} onChange={event => setShowPrevious(event.target.checked)} />{t("Show previous versions")}</label>}
-      <div className="documentGrid">{visibleDocuments.map(doc => <div className="document" key={doc.id}>
-        <label><input type="checkbox" disabled={doc.status !== 'ready' || !!busy || (ready.length >= 20 && !selected.includes(doc.id))} checked={selected.includes(doc.id)} onChange={event => setSelected(current => event.target.checked ? [...current, doc.id] : current.filter(id => id !== doc.id))} /><span dir="auto">{ready.includes(doc.id) ? `${ready.indexOf(doc.id) + 1}. ` : ''}{doc.name}</span></label>
+      <div className={'documentGrid' + (gridDocuments ? ' documentTiles' : '')}>{visibleDocuments.map(doc => <div className="document" key={doc.id}>
+        <label><input type="checkbox" disabled={doc.status !== 'ready' || !!busy || (ready.length >= 20 && !selected.includes(doc.id))} checked={selected.includes(doc.id)} onChange={event => setSelected(current => event.target.checked ? [...current, doc.id] : current.filter(id => id !== doc.id))} /><FileMark name={doc.name} /><span dir="auto">{ready.includes(doc.id) ? `${ready.indexOf(doc.id) + 1}. ` : ''}{doc.name}</span></label>
         <span className={'status ' + doc.status}>{documentStatusLabel[doc.status]}</span>
         {doc.publication_state === 'draft' && <span className="status">{t("Draft")}</span>}
         {doc.expires_on && <span className="status">{doc.expires_on < today ? (t("Expired") + " ") : (t("Expires") + " ")}{doc.expires_on}</span>}
@@ -1372,6 +1510,7 @@ export default function Workspace() {
       }} canSelect={id => selected.length + chatUploads.length < 20 && documents.some(item => item.id === id && isUsableSource(item))}
       onSelect={(id, value) => { if (value) setSelected(ids => ids.includes(id) ? ids : [...ids, id]); else removeSource(id); }}
       close={() => setShowChatLibrary(false)} t={t} />}
+    {paletteOpen && <CommandPalette actions={paletteActions} close={() => setPaletteOpen(false)} />}
     {previewTarget && <DocumentPreview target={previewTarget} load={loadPreview} close={() => setPreviewTarget(null)} locale={locale} />}
     {discussionId !== null && <DiscussionDialog key={organization + ':' + discussionId}
       path={'/documents/' + discussionId + '/comments'} title={t("Document discussion")} name={documents.find(item => item.id === discussionId)?.name ?? ''}

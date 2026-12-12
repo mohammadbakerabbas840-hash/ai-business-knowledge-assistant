@@ -1,23 +1,39 @@
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import type { FeatureCopyKey } from './interface-feature-copy';
+import { modelProvider, type Model, type ModelProvider } from './chat-models';
+import { useFeatureCopy } from './interface-language';
 
 type Translate = (key: FeatureCopyKey) => string;
 export const supportedFiles = '.pdf,.docx,.csv,.txt,.xlsx,.pptx,.md,.markdown';
 
 export type ChatAttachment = {
   key: string; name: string; status: string; error?: string; progress?: number;
+  bytes?: number; activity?: boolean; ready?: boolean;
   remove: () => void; retry?: () => void;
 };
 
-export function ChatComposer({ question, input, attachButton, busy, streaming, blocked, hint, attachments, canUpload, t, onChange, onSubmit, onUpload, onSources, onStop }: {
+export function FileMark({ name }: { name: string }) {
+  const format = name.split('.').at(-1)?.toLowerCase();
+  const icons: Record<string, string> = { pdf: 'PDF', docx: 'W', xlsx: 'X', csv: 'CSV', pptx: 'P', txt: 'TXT', md: 'MD', markdown: 'MD' };
+  const icon = format && Object.hasOwn(icons, format) ? icons[format] : '▤';
+  return <span className="fileMark" data-format={format} aria-hidden="true">{icon}</span>;
+}
+
+type ComposerModels = { options: Model[]; value: string; unavailable: boolean; defaultLabel: string; status?: string; onChange: (value: string) => void };
+
+export function ChatComposer({ question, input, attachButton, busy, streaming, blocked, hint, attachments, canUpload, models, t, onChange, onSubmit, onUpload, onSources, onStop }: {
   question: string; input: RefObject<HTMLTextAreaElement | null>; busy: boolean; streaming: boolean;
   attachButton: RefObject<HTMLButtonElement | null>;
   blocked: boolean; hint?: string; attachments: ChatAttachment[]; canUpload: boolean; t: Translate;
+  models: ComposerModels;
   onChange: (value: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onUpload: (files: File[]) => void; onSources: () => void; onStop: () => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
+  const { number } = useFeatureCopy();
   const [dragging, setDragging] = useState(false);
+  const providerLabels: Record<ModelProvider, string> = { openai: t('OpenAI'), gemini: t('Google Gemini'), local: t('Local models') };
+  const providerIcon = models.value && !models.unavailable ? { openai: '✳', gemini: '✦', local: '▤' }[modelProvider(models.value)] : '◇';
   useEffect(() => {
     const element = input.current;
     if (!element) return;
@@ -41,7 +57,10 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
     <label className="visuallyHidden" htmlFor="question">{t('Your question')}</label>
     {attachments.length > 0 && <ul className="attachmentList" aria-label={t('Attached sources')}>
       {attachments.map(item => <li className="attachmentChip" key={item.key}>
-        <div><bdi>{item.name}</bdi><span className="attachmentStatus" role="status">{item.status}</span>
+        <FileMark name={item.name} />
+        <div><bdi>{item.name}</bdi><span className={'attachmentStatus' + (item.activity ? ' activityLabel' : '')} role="status">
+          {item.ready && <span aria-hidden="true">✓ </span>}{item.status}</span>
+          {item.bytes !== undefined && <small className="fileSize">{number.format(Math.ceil(item.bytes / 1024))}{' '}{t('KB')}</small>}
           {item.progress !== undefined && <progress max={100} value={item.progress} aria-label={t('Upload progress')} />}
           {item.error && <span className="attachmentError" dir="auto">{item.error}</span>}
         </div>
@@ -55,7 +74,7 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
       onKeyDown={event => {
         if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         event.preventDefault();
-        if (!busy && !blocked && question.trim()) event.currentTarget.form?.requestSubmit();
+        if (!busy && !blocked && !models.unavailable && question.trim()) event.currentTarget.form?.requestSubmit();
       }} />
     <div className="composerFooter">
       <div className="composerTools">
@@ -63,14 +82,32 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
           const files = Array.from(event.currentTarget.files ?? []);
           event.currentTarget.value = '';
           if (files.length) onUpload(files);
-        }} /><button type="button" ref={attachButton} disabled={busy} onClick={() => picker.current?.click()}>
+        }} /><button type="button" ref={attachButton} disabled={busy} title={t('Choose or drop documents')} onClick={() => picker.current?.click()}>
           <span className="navIcon" aria-hidden="true" data-icon="↥" />{t('Attach documents')}</button></>}
         <button type="button" disabled={busy} onClick={onSources}><span className="navIcon" aria-hidden="true" data-icon="▤" />{t('Sources')}</button>
       </div>
+      <div className="composerSubmit">
+        <label className="composerModel">
+          <span className="visuallyHidden">{t('Model')}</span>
+          <span className="navIcon" aria-hidden="true" data-icon={providerIcon} />
+          <select dir="auto" value={models.value} onChange={event => models.onChange(event.currentTarget.value)}
+            disabled={busy || (!models.options.length && !models.unavailable)} aria-describedby={models.status ? 'composer-model-status' : undefined}>
+            <option value="">{models.defaultLabel}</option>
+            {models.unavailable && <option value={models.value} disabled>{models.value} · {t('Unavailable')}</option>}
+            {Object.entries(providerLabels).map(([provider, name]) => {
+              const options = models.options.filter(model => modelProvider(model.id) === provider);
+              return options.length > 0 && <optgroup key={provider} label={name}>
+                {options.map(model => <option key={model.id} value={model.id}>{model.id === 'local-excerpts' ? t('Local excerpts') : model.label}</option>)}
+              </optgroup>;
+            })}
+          </select>
+        </label>
       {streaming ? <button className="primary" type="button" onClick={onStop}>{t('Stop generation')}</button>
-        : <button className="primary sendQuestion" disabled={busy || blocked || !question.trim()}>
+        : <button className="primary sendQuestion" disabled={busy || blocked || models.unavailable || !question.trim()}>
           <span>{t('Send question')}</span><span className="navIcon" aria-hidden="true" data-icon="↑" /></button>}
+      </div>
     </div>
+    {models.status && <p id="composer-model-status" className="composerHint" role="status">{models.status}</p>}
     {blocked && <p className="composerHint" role="status">{hint ?? t('Wait for the selected documents to become available or remove them before sending.')}</p>}
   </form>;
 }

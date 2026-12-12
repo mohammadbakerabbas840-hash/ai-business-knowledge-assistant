@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { useFeatureCopy } from './interface-language';
 
 type Block = { type: 'paragraph' | 'heading' | 'code' | 'ordered' | 'unordered' | 'table'; lines: string[] };
@@ -38,8 +38,11 @@ function blocks(text: string): Block[] {
   return result;
 }
 
-export function AnswerContent({ text, citations, onCitation }: { text: string; citations: number[]; onCitation: (id: number) => void }) {
+export function AnswerContent({ text, citations, onCitation, outline = false }: {
+  text: string; citations: number[]; onCitation: (id: number) => void; outline?: boolean;
+}) {
   const { t, number } = useFeatureCopy();
+  const sectionId = useId();
   function inline(text: string) {
     return text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\[\d+\])/g).map((part, index): ReactNode => {
       if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return <strong key={index}>{part.slice(2, -2)}</strong>;
@@ -52,8 +55,11 @@ export function AnswerContent({ text, citations, onCitation }: { text: string; c
       return part;
     });
   }
-  return <div className="answerContent">{blocks(text).map(({ type, lines }, index) => {
-    if (type === 'heading') return <h3 key={index} dir="auto">{inline(lines[0])}</h3>;
+  const sections = blocks(text);
+  const headings = sections.flatMap(({ type, lines }, index) => type === 'heading' ? [{ label: lines[0], index }] : []);
+  const previewLength = !outline && text.length > 2400 && sections.length >= 6 ? 4 : sections.length;
+  function renderBlock({ type, lines }: Block, index: number) {
+    if (type === 'heading') return <h3 key={index} id={sectionId + '-' + index} tabIndex={outline ? -1 : undefined} dir="auto">{inline(lines[0])}</h3>;
     if (type === 'code') return <pre key={index} dir="ltr" tabIndex={0}><code>{lines.join('\n').split(/("[^"\n]*"|'[^'\n]*'|\b(?:const|let|return|import|SELECT|FROM|WHERE|def|class|if|else|for|true|false|null)\b|\b\d+(?:\.\d+)?\b)/g)
       .map((part, token) => token % 2 ? <span key={token}>{part}</span> : part)}</code></pre>;
     if (type === 'ordered' || type === 'unordered') {
@@ -71,5 +77,16 @@ export function AnswerContent({ text, citations, onCitation }: { text: string; c
       </table></div>;
     }
     return <p key={index} dir="auto">{inline(lines.join('\n'))}</p>;
-  })}</div>;
+  }
+  return <div className="answerContent">
+    {outline && headings.length > 1 && <nav className="reportOutline" aria-label={t('Report outline')}><ul>
+      {headings.map(item => <li key={item.index}><button type="button" dir="auto" onClick={() => {
+        document.getElementById(sectionId + '-' + item.index)?.focus();
+      }}>{item.label}</button></li>)}
+    </ul></nav>}
+    {sections.slice(0, previewLength).map(renderBlock)}
+    {previewLength < sections.length && <details><summary>{t('Read full response')}</summary>
+      {sections.slice(previewLength).map((section, index) => renderBlock(section, previewLength + index))}
+    </details>}
+  </div>;
 }

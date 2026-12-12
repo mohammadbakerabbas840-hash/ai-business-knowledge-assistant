@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -18,6 +18,9 @@ const calculationBatch = process.argv.includes('--spreadsheet-calcs-a') ? 'a'
 const verifyWorkbook = process.argv.includes('--spreadsheet-compare');
 const verifySpreadsheet = process.argv.includes('--spreadsheet') || calculationBatch !== null || verifyWorkbook;
 const verifyAuth = process.argv.includes('--auth');
+const verifyComposer = process.argv.includes('--composer');
+const verifyModels = process.argv.includes('--models');
+const verifyInteractions = process.argv.includes('--interactions');
 const comparisonWorkbook = verifyWorkbook
   ? (await readFile(new URL('../samples/spreadsheet-acceptance.xlsx', import.meta.url))).toString('base64') : '';
 assert(chromePath && origin, 'Provide the Chrome executable and local disposable frontend URL.');
@@ -29,14 +32,16 @@ const browser = spawn(chromePath, ['--headless=new', '--disable-gpu', '--no-firs
 let requestId = 0;
 let buffered = '';
 const pending = new Map();
+const eventHandlers = new Map();
 const exited = once(browser, 'exit');
 browser.stdio[4].setEncoding('utf8').on('data', chunk => {
   buffered += chunk;
   let end;
   while ((end = buffered.indexOf('\0')) !== -1) {
-    const { id, result, error } = JSON.parse(buffered.slice(0, end));
+    const { id, result, error, method, params } = JSON.parse(buffered.slice(0, end));
     buffered = buffered.slice(end + 1);
     pending.get(id)?.(result, error);
+    eventHandlers.get(method)?.(params);
   }
 });
 function command(method, params = {}, sessionId) {
@@ -59,6 +64,15 @@ try {
   const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params) => command(method, params, sessionId);
+  const screenshot = async name => {
+    if (!process.env.PREVIEW_SCREENSHOTS) return;
+    await mkdir(process.env.PREVIEW_SCREENSHOTS, { recursive: true });
+    await evaluate(`Promise.allSettled(document.getAnimations()
+      .filter(animation => animation.playState === 'running' && animation.effect?.getTiming().iterations !== Infinity)
+      .map(animation => animation.finished)).then(() => true)`);
+    const { data } = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    await writeFile(join(process.env.PREVIEW_SCREENSHOTS, name + '.png'), Buffer.from(data, 'base64'));
+  };
   async function evaluate(expression) {
     const response = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
     if (response.exceptionDetails) {
@@ -145,6 +159,27 @@ try {
     return false;
   })()`);
   assert(fixture, 'Fixture indexing did not finish.');
+  const modelFixture = { turns: [], removeGemini: false };
+  if (verifyModels) {
+    const openai = { id: 'configured-openai-fixture', label: 'Configured OpenAI fixture' };
+    const gemini = { id: 'gemini/configured-gemini-fixture', label: 'Configured Gemini fixture' };
+    eventHandlers.set('Fetch.requestPaused', ({ requestId, request }) => {
+      const isCatalog = new URL(request.url).pathname === '/api/models';
+      let fixture;
+      if (isCatalog) fixture = modelFixture.removeGemini ? [openai] : [openai, gemini];
+      else {
+        const turn = JSON.parse(request.postData);
+        modelFixture.turns.push(turn);
+        fixture = modelFixture.removeGemini && turn.model === gemini.id ? { type: 'error', status: 502, code: 'provider_model_unavailable' }
+          : { type: 'final', answer: { answer: 'Synthetic model result.', conversation_id: 1,
+            assistant_message_id: modelFixture.turns.length, model: turn.model === gemini.id ? 'gemini/actual-fixture' : openai.id } };
+      }
+      void send('Fetch.fulfillRequest', { requestId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: isCatalog ? 'application/json' : 'application/x-ndjson' }],
+        body: Buffer.from(JSON.stringify(fixture) + '\n').toString('base64') });
+    });
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*/api/models' }, { urlPattern: '*/api/chat/stream' }] });
+  }
   await send('Page.reload');
   await waitFor('Boolean(document.querySelector(".workspaceNav"))', 'Workspace navigation missing');
   await evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(el => el.textContent === 'Documents').click()`);
@@ -358,6 +393,16 @@ try {
       await waitFor(`[...document.querySelectorAll('td')].some(el => el.textContent === '23.00')`, 'Spreadsheet calculated result missing');
       assert.equal(await evaluate(`Boolean(document.querySelector('meter[aria-label="Absolute value for Sales"]'))`), true);
       assert.equal(await evaluate(`document.querySelectorAll('.spreadsheetPlot rect').length`), 2);
+      await evaluate(`(() => { const button = [...document.querySelectorAll('button')].find(el => el.textContent === 'Open large chart'); button.focus(); button.click(); })()`);
+      await waitFor(`document.querySelector('.chartDialog[open] td')?.textContent === '23.00' ||
+        [...document.querySelectorAll('.chartDialog[open] td')].some(el => el.textContent === '23.00')`, 'Large chart did not expose exact values');
+      await screenshot('spreadsheet-chart');
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(`!document.querySelector('.chartDialog[open]') && document.activeElement?.textContent === 'Open large chart'`, 'Large chart did not restore focus');
+      await setInput('.resultFilter input', 'Ops');
+      await waitFor(`[...document.querySelectorAll('[aria-label="Spreadsheet analysis results"] tbody td:first-of-type')].map(el => el.textContent).join() === '4.00'`,
+        'Table filter changed the wrong rows');
       await chartType('pie');
       await waitFor(`Boolean(document.querySelector('.spreadsheetPie:not(.spreadsheetDonut)'))`, 'Pie chart did not render');
       await chartType('donut');
@@ -374,6 +419,14 @@ try {
         await chartType(type);
         await waitFor(`Boolean(document.querySelector('.spreadsheetPlot ${shape}'))`, type + ' chart did not render');
       }
+      await setInput('input[placeholder="Total Revenue by Department"]', 'Pivot total Revenue by Department, Note');
+      await evaluate(`[...document.querySelectorAll('button')].find(el => el.textContent === 'Analyze').click()`);
+      await waitFor(`Boolean(document.querySelector('.spreadsheetChart option[value="stacked"]'))`, 'Additive pivot did not offer a stacked chart');
+      await chartType('stacked');
+      await waitFor(`document.querySelectorAll('.spreadsheetPlot rect').length === 3`, 'Pivot segments do not match the fixture');
+      await evaluate(`[...document.querySelectorAll('.spreadsheetLegend button')].find(el => el.textContent.trim() === 'Reviewed').click()`);
+      await waitFor(`document.querySelectorAll('.spreadsheetPlot rect').length === 1 &&
+        document.querySelector('.spreadsheetPlot title')?.textContent.endsWith('10.25')`, 'Hiding a series changed the remaining value');
     }
     const analysisCases = [
       ['combined filters and grouping', 'Total Revenue by Department, Note where Revenue > 11 AND Department = "Sales" OR Department = "Ops"', 'total', ['12.75', '4.00']],
@@ -443,8 +496,9 @@ try {
         });
       }
       assert(downloadedPdf?.subarray(0, 5).equals(Buffer.from('%PDF-')), 'The authorized PDF report did not download');
+      await waitFor(`[...document.querySelectorAll('button')].some(el => el.textContent.trim() === 'Print or save PDF' && !el.disabled)`, 'Print action is missing after the PDF download');
       await evaluate(`window.print = () => { document.body.dataset.printRequested = 'yes'; };
-        [...document.querySelectorAll('button')].find(el => el.textContent === 'Print or save PDF').click(); true`);
+        [...document.querySelectorAll('button')].find(el => el.textContent.trim() === 'Print or save PDF').click(); true`);
       await waitFor(`document.body.dataset.printRequested === 'yes'`, 'Print did not open after validating spreadsheet access');
       await send('Emulation.setEmulatedMedia', { media: 'print' });
       await waitFor(`document.querySelector('.spreadsheetPrintReport')?.getClientRects().length > 0 &&
@@ -479,7 +533,7 @@ try {
       console.log(JSON.stringify({ spreadsheetPreview: true, groupedTotal: '23.00', advancedTotal: '12.75',
         chartAccessibleName: true, interactiveChart: true, csvDownload: true, xlsxDownload: true, pdfDownload: true,
         printablePdf: true, arabicPdfDownload: true, arabicSpreadsheetStatePreserved: true,
-        charts: ['bar', 'pie', 'donut', 'line', 'area', 'scatter'], chartFilter: true, januaryTotal: '14.25' }));
+        charts: ['bar', 'pie', 'donut', 'line', 'area', 'scatter', 'stacked'], chartFilter: true, largeChartFocus: true, resultFilter: true, januaryTotal: '14.25' }));
     }
     if (verifyWorkbook) {
       await evaluate(`(() => {
@@ -522,7 +576,7 @@ try {
     })()`);
     await waitFor(`[...document.querySelectorAll('button')].some(el => el.textContent === 'Send question' && !el.disabled)`, 'Chat composer did not accept input');
     await evaluate(`[...document.querySelectorAll('button')].find(el => el.textContent === 'Send question').click()`);
-    await waitFor(`document.querySelector('.thread .assistant p')?.textContent.includes('25 days')`, 'Verified stream answer did not render');
+    await waitFor(`document.querySelector('.thread .assistant .answerContent')?.textContent.includes('25 days')`, 'Verified stream answer did not render');
     assert.equal(await evaluate(`Boolean(document.querySelector('.thread .assistant .sources'))`), true);
     assert.equal(await evaluate(`document.querySelector('[aria-label="Provisional answer"]') === null`), true);
     console.log(JSON.stringify({ localStreamingRoute: true, verifiedCitation: true }));
@@ -549,6 +603,177 @@ try {
     await waitFor(`[...document.querySelectorAll('[role="status"]')].some(el => el.textContent === 'No matching items in this workspace.')`,
       'Empty result was not announced');
     console.log(JSON.stringify({ keywordPassageSearch: true, highlightedMatch: true, searchPreview: true, emptyResultAnnounced: true }));
+  }
+  if (verifyModels) {
+    const selector = "document.querySelector('.knowledgeComposer .composerModel select')";
+    const navigate = name => evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(button => button.textContent === ${JSON.stringify(name)}).click()`);
+    const choose = model => evaluate(`(() => { const control = ${selector}; control.value = ${JSON.stringify(model)};
+      control.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    const ask = async text => {
+      await evaluate(`document.querySelector('#question').focus()`);
+      await send('Input.insertText', { text });
+      await waitFor(`!document.querySelector('.knowledgeComposer .sendQuestion')?.disabled`, 'Composer would not submit the model fixture');
+      await evaluate(`document.querySelector('.knowledgeComposer .sendQuestion').click()`);
+    };
+    await navigate('Home');
+    await waitFor(`(${selector})?.options.length === 3`, 'Configured model groups were not rendered');
+    assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('optgroup'), group => group.label)`), ['OpenAI', 'Google Gemini']);
+    assert.equal(await evaluate(`(${selector}).selectedOptions[0].textContent`), 'Default model');
+    await choose('gemini/configured-gemini-fixture');
+    await send('Page.reload');
+    await waitFor(`(${selector})?.value === 'gemini/configured-gemini-fixture' && !(${selector})?.selectedOptions[0].disabled`, 'Saved model was not restored from this browser');
+    await navigate('AI Assistant');
+    assert.equal(await evaluate(`(${selector}).value`), 'gemini/configured-gemini-fixture');
+    await navigate('Home');
+    await ask('Verify the Gemini fixture');
+    await waitFor(`document.querySelector('.view-chat .responseModel')?.textContent.includes('gemini/actual-fixture')`, 'Answer attribution did not use the model returned by the stream');
+    assert.equal(modelFixture.turns[0].model, 'gemini/configured-gemini-fixture');
+    await choose('configured-openai-fixture');
+    await ask('Verify the OpenAI fixture');
+    await waitFor(`document.querySelectorAll('.responseModel').length === 2`, 'OpenAI fixture result was not shown');
+    assert.equal(modelFixture.turns[1].model, 'configured-openai-fixture');
+    assert.equal(modelFixture.turns[1].conversation_id, 1);
+    await choose('gemini/configured-gemini-fixture');
+    modelFixture.removeGemini = true;
+    await ask('Verify an unavailable model');
+    await waitFor(`(${selector})?.selectedOptions[0].disabled && document.getElementById('composer-model-status')?.textContent.includes('unavailable')`, 'Removed model did not require an explicit new choice');
+    assert.equal(await evaluate(`document.querySelector('.knowledgeComposer .sendQuestion').disabled`), true);
+    assert.equal(modelFixture.turns.length, 3);
+    await choose('');
+    await evaluate(`document.querySelector('.knowledgeComposer .sendQuestion').click()`);
+    await waitFor(`document.querySelectorAll('.responseModel').length === 3`, 'Default retry did not complete');
+    assert.equal(Object.hasOwn(modelFixture.turns[3], 'model'), false);
+    await evaluate(`(() => { document.querySelector('.profileMenu summary bdi').closest('summary').click();
+      document.querySelector('.profileMenu[open] button[aria-pressed]').click();
+      const language = document.querySelector('.profileMenu[open] select'); language.value = 'ar';
+      language.dispatchEvent(new Event('change', { bubbles: true })); document.querySelector('.profileMenu[open]').open = false; })()`);
+    await waitFor(`document.documentElement.dir === 'rtl' && (${selector})?.selectedOptions[0].textContent === 'النموذج الافتراضي'`, 'Arabic default label was missing');
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    assert.equal(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
+    console.log(JSON.stringify({ modelFixtures: true, providerGroups: true, homeToChatSelection: true, streamPayloads: true,
+      actualModelAttribution: true, explicitUnavailableRecovery: true, savedPreference: true, arabicDarkMobile: true }));
+  }
+  if (verifyInteractions) {
+    await send('Network.enable');
+    let searchRequests = 0;
+    eventHandlers.set('Network.requestWillBeSent', ({ request }) => {
+      if (new URL(request.url).pathname === '/api/search') searchRequests++;
+    });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await evaluate(`document.querySelector('.account > button').focus()`);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'k', code: 'KeyK', modifiers: 2, windowsVirtualKeyCode: 75 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'k', code: 'KeyK', modifiers: 2, windowsVirtualKeyCode: 75 });
+    await waitFor(`document.activeElement?.id === 'palette-input'`, 'Keyboard command did not focus the palette');
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector('.commandPalette')).animationName`), 'none');
+    await screenshot('command-palette');
+    await send('Input.insertText', { text: 'Search the knowledge base' });
+    await waitFor(`document.querySelectorAll('.commandPalette [role="option"]').length === 1`, 'Palette filter forgot the search action');
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await waitFor(`Boolean(document.querySelector('#workspace-search-input')) && !document.querySelector('.commandPalette')`, 'Enter did not open Search');
+    assert.equal(searchRequests, 0, 'Filtering or navigating from the palette made a search API request');
+    await evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(el => el.textContent === 'Documents').click()`);
+    await waitFor(`Boolean(document.querySelector('.documentGrid'))`, 'Document library did not open');
+    await evaluate(`[...document.querySelectorAll('button')].find(el => el.textContent === 'Grid view').click()`);
+    await waitFor(`Boolean(document.querySelector('.documentTiles .fileMark'))`, 'Grid toggle did not retain document type badges');
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    await evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(el => el.textContent === 'Home').click()`);
+    await waitFor(`Boolean(document.querySelector('.homeHero'))`, 'Home did not open');
+    console.log(JSON.stringify({ paletteKeyboard: true, reducedMotion: true, documentGrid: true, paletteSearchRequests: searchRequests }));
+  }
+  if (verifyComposer) {
+    const composerStage = process.env.PREVIEW_SCREENSHOTS || join('artifacts', 'workspace-redesign-local', 'screenshots');
+    await mkdir(composerStage, { recursive: true });
+    const click = label => evaluate(`(() => {
+      const button = [...document.querySelectorAll('button')].find(el => el.textContent.trim() === ${JSON.stringify(label)} && !el.disabled && el.getClientRects().length);
+      if (!button) throw new Error('Missing available button: ' + ${JSON.stringify(label)});
+      button.focus(); button.click();
+    })()`);
+    const drop = files => evaluate(`(() => {
+      const transfer = new DataTransfer();
+      for (const [name, content] of ${JSON.stringify(files)}) transfer.items.add(new File([content], name));
+      document.querySelector('.knowledgeComposer').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    })()`);
+    const screen = async name => {
+      const { data } = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      await writeFile(join(composerStage, name + '.png'), Buffer.from(data, 'base64'));
+    };
+    await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await click('Home');
+    await waitFor(`Boolean(document.querySelector('.homeHero .knowledgeComposer'))`, 'Home composer is missing');
+    await click('Sources');
+    await waitFor(`document.activeElement?.type === 'search' && Boolean(document.querySelector('.sourcePicker[open]'))`, 'Source picker did not focus its search field');
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor(`!document.querySelector('.sourcePicker[open]') && document.activeElement?.textContent.includes('Sources')`, 'Source picker did not restore focus');
+    await drop([['invalid.exe', 'unsupported']]);
+    await waitFor(`document.querySelector('[role="alert"]')?.textContent.includes('supported document format')`, 'Unsupported upload was not rejected');
+    await send('Page.setInterceptFileChooserDialog', { enabled: true });
+    await click('Attach documents');
+    const { root } = await send('DOM.getDocument');
+    const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: '.knowledgeComposer input[type="file"]' });
+    await send('DOM.setFileInputFiles', { nodeId, files: [join(process.cwd(), 'samples', 'company-policy.txt')] });
+    await send('Page.setInterceptFileChooserDialog', { enabled: false });
+    await waitFor(`Array.from(document.querySelectorAll('.attachmentChip')).some(el => el.textContent.includes('company-policy.txt') && el.textContent.includes('Ready'))`, 'The file picker did not attach and index its document');
+    await evaluate(`document.querySelector('[aria-label="Remove attachment company-policy.txt"]').click()`);
+    await drop([['leave.txt', 'Annual leave is 25 days.'], ['hours.txt', 'The weekly schedule is 37 hours.']]);
+    await waitFor(`Array.from(document.querySelectorAll('.attachmentChip')).filter(el => el.textContent.includes('Ready')).length === 2`, 'Both uploaded sources did not become ready and selected');
+    await screen('home-desktop');
+    await drop([['broken.pdf', '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF']]);
+    await waitFor(`Array.from(document.querySelectorAll('.attachmentChip')).some(el => el.textContent.includes('broken.pdf') && Boolean(el.querySelector('button:not([aria-label])')) && !el.querySelector('button:not([aria-label])').disabled)`, 'Failed upload or indexing did not offer retry');
+    await click('Retry');
+    await waitFor(`Array.from(document.querySelectorAll('.attachmentChip')).some(el => el.textContent.includes('broken.pdf') && Boolean(el.querySelector('button:not([aria-label])')) && !el.querySelector('button:not([aria-label])').disabled)`, 'Failed file did not return to a recoverable state');
+    await evaluate(`document.querySelector('[aria-label="Remove attachment broken.pdf"]').click()`);
+    await evaluate(`document.querySelector('[aria-label="Remove attachment hours.txt"]').click()`);
+    assert.equal(await evaluate(`(async () => (await (await fetch('/api/documents', { headers: {
+      Authorization: 'Bearer ' + sessionStorage.getItem('knowledge-token'), Accept: 'application/json'
+    }})).json()).data.some(item => item.name === 'hours.txt'))()`), true);
+    await send('Network.enable');
+    await send('Network.emulateNetworkConditions', { offline: false, latency: 2500, downloadThroughput: -1, uploadThroughput: -1 });
+    await evaluate(`document.querySelector('#question').focus()`);
+    await send('Input.insertText', { text: 'How many days of annual leave do we get?' });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await waitFor(`Boolean([...document.querySelectorAll('.knowledgeComposer button')].find(el => el.textContent === 'Stop generation'))`, 'Stop generation was not available');
+    await click('Stop generation');
+    await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await waitFor(`!document.querySelector('.knowledgeComposer textarea')?.disabled && Boolean(document.querySelector('.knowledgeComposer textarea')?.value)`, 'Cancelled request did not retain the draft');
+    await click('Send question');
+    await waitFor(`document.querySelector('.view-chat .assistant .answerContent')?.textContent.includes('25 days')`, 'Home question did not open chat with a cited answer');
+    assert.equal(await evaluate(`document.querySelectorAll('.view-chat .thread .message.user').length`), 1);
+    await waitFor(`Boolean(document.querySelector('.view-chat .sources details'))`, 'Chat did not display supporting evidence');
+    await evaluate(`document.querySelector('.view-chat .inlineCitation').click()`);
+    await waitFor(`document.querySelector('dialog[open] mark')?.textContent.includes('25 days')`, 'Inline citation did not open its verified passage');
+    await click('Close preview');
+    await screen('assistant-desktop');
+    await click('Compare documents');
+    await click('Select documents');
+    await evaluate(`Array.from(document.querySelectorAll('.sourcePicker label')).find(el => el.textContent.includes('hours.txt')).querySelector('input').click()`);
+    await click('Done');
+    await click('Compare selected documents');
+    await waitFor(`document.querySelector('.comparisonTarget h3')?.textContent.includes('hours.txt')`, 'Selected sources did not reach document comparison');
+    await click('Business reports');
+    await waitFor(`Boolean(document.querySelector('#reports-title'))`, 'Business reports view did not load');
+    await click('Generate draft');
+    await waitFor(`Boolean(document.querySelector('[aria-labelledby="reports-title"] textarea'))`, 'A report draft did not open');
+    await click('Preview edited text');
+    await waitFor(`document.querySelector('.reportReading .answerContent')?.textContent.includes('25 days')`, 'Report preview did not render the authorized draft text');
+    await click('Home');
+    await waitFor(`Array.from(document.querySelectorAll('.overviewLists section')).some(el => el.querySelector('h2')?.textContent === 'Recent reports' && Boolean(el.querySelector('li button')))`, 'Generated draft was missing from Home activity');
+    await click('AI Assistant');
+    await evaluate(`(() => { document.querySelector('.profileMenu summary bdi').closest('summary').click();
+      document.querySelector('.profileMenu[open] button[aria-pressed]').click();
+      const select = document.querySelector('.profileMenu[open] select'); select.value = 'ar';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('.profileMenu[open]').open = false; })()`);
+    await waitFor(`document.documentElement.dir === 'rtl' && Boolean(document.querySelector('[data-theme="dark"]'))`, 'Arabic or dark mode did not apply');
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await evaluate(`document.querySelector('button[aria-controls="workspace-sidebar"][aria-expanded="true"]')?.click()`);
+    assert.equal(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
+    await screen('assistant-arabic-mobile');
+    console.log(JSON.stringify({ homeComposer: true, filePicker: true, multiFileDrop: true, automaticSourceSelection: true,
+      failedFileRetry: true, removingAttachmentKeptDocument: true, keyboardSubmit: true, stopAndRetry: true, inlineCitationPreview: true,
+      documentComparison: true, businessReportDraft: true, rtlDarkMobile: true }));
   }
   if (verifyAuth) {
     if (verifyChat && await evaluate(`Boolean(document.querySelector('dialog[open]'))`)) {
@@ -617,9 +842,9 @@ try {
       await evaluate(`document.querySelector('header details[open]')?.removeAttribute('open')`);
     }
     const viewHeadings = {
-      en: ['Overview', 'AI Assistant', 'Conversations', 'Search', 'Documents', 'Compare documents', 'Business reports',
+      en: ['Home', 'AI Assistant', 'Conversations', 'Search', 'Documents', 'Compare documents', 'Business reports',
         'Spreadsheet analytics', 'Usage analytics', 'Feedback review', 'Organization'],
-      ar: ['نظرة عامة', 'المساعد الذكي', 'المحادثات', 'البحث', 'المستندات', 'مقارنة المستندات', 'تقارير الأعمال',
+      ar: ['الرئيسية', 'المساعد الذكي', 'المحادثات', 'البحث', 'المستندات', 'مقارنة المستندات', 'تقارير الأعمال',
         'تحليل جداول البيانات', 'تحليلات الاستخدام', 'مراجعة الملاحظات', 'المؤسسة'],
     };
     async function visitWorkspaceViews(language) {

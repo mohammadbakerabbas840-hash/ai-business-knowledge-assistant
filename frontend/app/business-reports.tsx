@@ -1,5 +1,6 @@
 import { useFeatureCopy } from './interface-language';
-import { useState } from 'react';
+import { useId, useState } from 'react';
+import { AnswerContent } from './answer-content';
 
 const templates = {
   executive: 'Executive summary', performance: 'Performance report', policy: 'Policy summary',
@@ -21,6 +22,8 @@ function Editor({ draft, busy, onSave, onExport, onDelete }: {
   const { t } = useFeatureCopy();
   const [title, setTitle] = useState(draft.title);
   const [body, setBody] = useState(draft.body);
+  const [preview, setPreview] = useState(false);
+  const evidenceId = useId();
   const dirty = title !== draft.title || body !== draft.body;
   return <>
     <h3>{t("Draft preview")}</h3>
@@ -29,12 +32,23 @@ function Editor({ draft, busy, onSave, onExport, onDelete }: {
       <label>{t("Title")}<input value={title} onChange={event => setTitle(event.target.value)} required maxLength={120} dir="auto" /></label>
       <label>{t("Report text")}<textarea value={body} onChange={event => setBody(event.target.value)} required maxLength={16000} rows={9} dir="auto" /></label>
       <div className="comparisonToolbar">
+        <button type="button" aria-expanded={preview} onClick={() => setPreview(value => !value)}>{t('Preview edited text')}</button>
         <button disabled={busy || !dirty}>{t("Save edits")}</button>
         <button type="button" disabled={busy || dirty} onClick={onExport}>{t("Download DOCX")}</button>
         <button type="button" disabled={busy} onClick={onDelete}>{t("Delete draft")}</button>
       </div>
     </form>
-    {draft.sources.map(source => <details key={source.id}>
+    {preview && <section className="reportReading">
+      <h3 dir="auto">{title}</h3>
+      <AnswerContent text={body} citations={draft.sources.map(source => source.id)} outline onCitation={id => {
+        const target = document.getElementById(evidenceId + '-' + id);
+        if (target instanceof HTMLDetailsElement) {
+          target.open = true;
+          target.querySelector('summary')?.focus();
+        }
+      }} />
+    </section>}
+    {draft.sources.map(source => <details key={source.id} id={evidenceId + '-' + source.id}>
       <summary dir="auto">[{source.id}] {source.name} · {source.location}</summary>
       <p dir="auto">{source.excerpt}</p>
     </details>)}
@@ -57,7 +71,14 @@ export function BusinessReports({ reports, draft, busy, selected, onGenerate, on
       <button disabled={busy || selected < (template === 'comparison' ? 2 : 1) || selected > 10}>{t("Generate draft")}</button>
     </form>
     <p className="muted">{t("Select up to ten current, published documents. Local mode assembles excerpts. A configured model writes a cited narrative.")}</p>
-    {reports.length > 0 && <label>{t("Open saved draft")}{' '}<select value={draft?.id ?? ''} disabled={busy}
+    {reports.length > 0 && <ul className="reportCards" aria-label={t('Recent reports')}>
+      {reports.slice(0, 3).map(report => <li key={report.id}>
+        <button type="button" disabled={busy} aria-current={draft?.id === report.id ? 'true' : undefined} onClick={() => onOpen(report.id)}>
+          <bdi>{report.title}</bdi><small>{t(templates[report.template])}</small>
+        </button>
+      </li>)}
+    </ul>}
+    {reports.length > 3 && <label>{t("Open saved draft")}{' '}<select value={draft?.id ?? ''} disabled={busy}
       onChange={event => { if (event.target.value) onOpen(Number(event.target.value)); }}>
       <option value="">{t("Choose a draft")}</option>
       {reports.map(report => <option key={report.id} value={report.id}>{report.title}</option>)}

@@ -50,14 +50,14 @@ export function DocumentComparison({ report, busy, onClose, onExport }: {
         <h3 dir="auto">{baseline} / {name}</h3>
         <p>{number.format(target.counts.added)}{' '}{t("added ·")}{' '}{number.format(target.counts.removed)}{' '}{t("removed ·")}{' '}{number.format(target.counts.modified)}{' '}{t("modified blocks")}</p>
         {!changed && <p>{t("No changes in indexed text.")}</p>}
-        {target.changes.map((change, index) => <section className="diffBlock" key={index}>
-          <h4>{kindLabels[change.kind]}</h4>
+        {target.changes.map((change, index) => <details className="diffBlock" data-change={change.kind} key={index} open={index === 0}>
+          <summary>{kindLabels[change.kind]} · {number.format(index + 1)}</summary>
           {change.numeric_change && <p>{t("Number changed from")}{' '}<bdi>{change.numeric_change.before}</bdi>{' '}{t("to")}{' '}<bdi>{change.numeric_change.after}</bdi>{' '}{t("· Difference")}{' '}<bdi>{change.numeric_change.delta}</bdi></p>}
           <div className="diffGrid">
             <Excerpts title={baseline} rows={change.before} count={change.before_count} />
             <Excerpts title={name} rows={change.after} count={change.after_count} />
           </div>
-        </section>)}
+        </details>)}
         {target.omitted_changes > 0 && <p className="muted">{number.format(target.omitted_changes)}{' '}{t("additional change blocks are outside the excerpt limit.")}</p>}
       </article>;
     })}

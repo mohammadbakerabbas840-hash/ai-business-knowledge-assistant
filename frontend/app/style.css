@@ -361,6 +361,14 @@ summary { cursor: pointer; font-weight: 600; font-size: .875rem; }
 .knowledgeComposer textarea:placeholder-shown { direction: inherit; text-align: start; }
 .composerTools { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; min-inline-size: 0; }
 .composerTools button { display: inline-flex; align-items: center; gap: .35rem; border-color: transparent; padding-inline: .55rem; }
+.composerSubmit { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; min-inline-size: 0; gap: .4rem; margin-inline-start: auto; }
+.knowledgeComposer .composerModel { display: inline-flex; align-items: center; gap: .2rem; min-inline-size: 0; max-inline-size: 100%; font-weight: 500; }
+.composerModel select, [data-theme="dark"] .composerModel select {
+  min-inline-size: 0; max-inline-size: min(15rem, 57vw); min-block-size: 2.3rem;
+  padding-block: .32rem; background: var(--panel); color: var(--ink); font: inherit;
+}
+.composerModel optgroup { background: var(--panel); color: var(--ink); }
+.responseModel { display: block; margin-block: .4rem; overflow-wrap: anywhere; }
 .sendQuestion { display: flex; align-items: center; gap: .5rem; }
 .composerHint { margin: .15rem 0 0; color: var(--muted); font-size: .86rem; }
 .composerDisclaimer { margin: .45rem .1rem 0; color: var(--muted); font-size: .82rem; text-align: center; }
@@ -432,4 +440,130 @@ summary { cursor: pointer; font-weight: 600; font-size: .875rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   .productWorkspace button, .authShell button { transition: none; }
+}
+
+/* Shared interaction timings. Motion uses opacity and transforms; layout stays stable. */
+:root {
+  --motion-fast: 130ms;
+  --motion-enter: 230ms;
+  --motion-ease: cubic-bezier(.2, .7, .25, 1);
+}
+@keyframes surface-enter { from { opacity: .65; transform: translateY(.35rem); } to { opacity: 1; transform: none; } }
+@keyframes indicator-pulse { 50% { opacity: .45; } }
+.productWorkspace :is(button, summary, .knowledgeComposer), .authShell button {
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease,
+    color var(--motion-fast) ease, transform var(--motion-fast) var(--motion-ease);
+}
+.productWorkspace :is(header, .history, .workspaceMain), .productWorkspace {
+  transition: background-color var(--motion-enter) ease, color var(--motion-enter) ease;
+}
+.productWorkspace button:active:not(:disabled) { transform: translateY(1px); }
+.workspaceNav button { position: relative; }
+.productWorkspace .workspaceNav .navGroupToggle { justify-content: space-between; font-size: .8rem; color: var(--muted); font-weight: 650; }
+.workspaceNav button[aria-current="page"]::before {
+  content: ""; position: absolute; inset-inline-start: 0; inset-block: .46rem; inline-size: .19rem;
+  border-radius: 1rem; background: var(--accent); animation: surface-enter var(--motion-enter) var(--motion-ease) both;
+}
+.productWorkspace :is(.homeHero, .workspaceMain > section, .welcome, .message, .notice, .error, dialog[open], details[open] > div) {
+  animation: surface-enter var(--motion-enter) var(--motion-ease) both;
+}
+.productWorkspace .provisionalAnswer p:not([role]) { animation: surface-enter var(--motion-fast) ease both; }
+.loadingSkeleton { animation: indicator-pulse 1.15s ease infinite; }
+.activityLabel::before {
+  content: ""; display: inline-block; inline-size: .48rem; block-size: .48rem; margin-inline-end: .4rem; border-radius: 50%;
+  background: currentColor; vertical-align: .12em; animation: indicator-pulse 1s ease infinite;
+}
+.workspaceMain :is(.homeActions button, .overviewLists section, .documentTiles .document) { min-inline-size: 0; }
+.homeActions button:hover:not(:disabled) { transform: translateY(-2px); box-shadow: var(--surface-shadow); }
+.homeActions button:active:not(:disabled) { transform: none; }
+.overviewLists section button bdi { overflow-wrap: anywhere; }
+.overviewLists .fileMark { margin-inline-end: .35rem; }
+.knowledgeComposer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
+.knowledgeComposer .fileSize { color: var(--muted); }
+.attachmentChip .fileMark { align-self: flex-start; margin-block-start: .15rem; }
+.fileMark, .memberAvatar {
+  display: inline-grid; place-items: center; min-inline-size: 1.9rem; block-size: 1.9rem; flex: 0 0 auto;
+  background: var(--soft); color: var(--ink); border: 1px solid var(--line); border-radius: .46rem;
+  padding-inline: .24rem; font-size: .66rem; font-weight: 750; line-height: 1;
+}
+.fileMark:is([data-format="pdf"], [data-format="pptx"]) { border-block-end: 2px solid #bb6152; }
+.fileMark[data-format="docx"] { border-block-end: 2px solid #538cba; }
+.fileMark:is([data-format="csv"], [data-format="xlsx"]) { border-block-end: 2px solid #3f916d; }
+.memberIdentity { display: inline-flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.memberAvatar { border-radius: 50%; font-size: .83rem; }
+.jumpToLatest { position: absolute; inset-block-end: calc(100% + .35rem); inset-inline-end: .4rem; box-shadow: var(--surface-shadow); }
+@media (min-height: 39rem) { .view-chat .composerDock { position: relative; } }
+.answerContent details { border: 1px solid var(--line); padding: .45rem .65rem; border-radius: .65rem; }
+.inlineCitation:focus-visible, .inlineCitation:hover { background: var(--soft); }
+.documentFilters button { align-self: end; }
+.documentGrid.documentTiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .75rem; }
+.documentTiles .document { display: block; padding: .85rem; border: 1px solid var(--line); border-radius: .8rem; background: var(--panel); }
+.documentTiles .document > button { margin: .25rem; }
+.documentTiles .document > label { display: flex; gap: .38rem; align-items: center; }
+.documentTiles .document > label span { overflow-wrap: anywhere; }
+.chartDialog {
+  inline-size: min(94vw, 55rem); max-block-size: 90dvh; overflow: auto;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+}
+.chartGraphic { animation: surface-enter var(--motion-enter) var(--motion-ease) both; }
+.chartDialog .spreadsheetPlot { max-inline-size: 100%; }
+.resultFilter { display: block; margin-block: .75rem .4rem; }
+.resultFilter input { max-inline-size: 100%; }
+.reportReading { background: var(--panel); border: 1px solid var(--line); border-radius: .8rem; padding: .85rem; margin-block: .75rem; }
+.reportOutline ul { display: flex; flex-wrap: wrap; gap: .4rem; list-style: none; padding: 0; }
+.reportOutline li { min-inline-size: 0; }
+.reportOutline button { overflow-wrap: anywhere; }
+.reportCards { display: grid; gap: .55rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); padding: 0; list-style: none; }
+.reportCards button { inline-size: 100%; min-block-size: 4.25rem; text-align: start; overflow-wrap: anywhere; }
+.reportCards button[aria-current="true"] { background: var(--soft); border-color: var(--accent); }
+.reportCards small { display: block; color: var(--muted); }
+.followupActions { margin-block-start: .7rem; }
+.diffBlock { border: 1px solid var(--line); border-inline-start-width: .25rem; border-radius: .65rem; padding: .65rem; margin-block: .5rem; }
+.diffBlock[data-change="added"] { border-inline-start-color: #4b9276; }
+.diffBlock[data-change="removed"] { border-inline-start-color: #b75f52; }
+.diffBlock[data-change="modified"] { border-inline-start-color: #b37d38; }
+.diffBlock > summary { cursor: pointer; font-weight: 650; }
+.reviewTimeline { border-inline-start: 1px solid var(--line); padding-inline-start: 1.1rem; margin-inline-start: .25rem; }
+.reviewTimeline li { padding-block: .28rem; }
+.commandPalette {
+  inline-size: min(95vw, 35rem); max-block-size: min(80dvh, 35rem); overflow: auto; padding: 1.05rem;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 12px 48px #142d2844;
+}
+.commandPalette::backdrop, .chartDialog::backdrop { background: #13251e75; }
+.paletteHeading { display: flex; justify-content: space-between; align-items: center; gap: .6rem; margin-block-end: .55rem; }
+.paletteHeading h2 { margin: 0; }
+.commandPalette input {
+  inline-size: 100%; padding: .55rem .75rem; color: var(--ink); background: var(--panel);
+  border-radius: .55rem; border: 1px solid var(--line);
+}
+.commandPalette [role="listbox"] { max-block-size: 45dvh; overflow: auto; margin-block: .4rem; }
+.paletteGroup { color: var(--muted); font-size: .82rem; padding: .35rem .5rem; }
+.commandPalette [role="option"] { display: flex; align-items: center; gap: .6rem; padding: .35rem .5rem; border-radius: .55rem; cursor: pointer; }
+.commandPalette [role="option"]:is([aria-selected="true"], :hover) { background: var(--soft); }
+.commandPalette [role="option"] bdi { overflow-wrap: anywhere; min-inline-size: 0; }
+.sidebarDensity { display: none; }
+@supports (appearance: base-select) {
+  .composerModel select, .composerModel select::picker(select) { appearance: base-select; }
+  .composerModel select::picker(select) {
+    color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: .65rem;
+    padding: .25rem; box-shadow: var(--surface-shadow); max-inline-size: min(85vw, 24rem);
+  }
+  .composerModel select:open::picker(select) { animation: surface-enter var(--motion-fast) var(--motion-ease) both; }
+  .composerModel select option { padding: .32rem .5rem; white-space: normal; }
+}
+@media (min-width: 701px) {
+  .productWorkspace .sidebarDensity { display: block; margin-inline-start: auto; }
+  .productWorkspace.navigationCompact:not(.navigationClosed) { grid-template-columns: 4.75rem minmax(0, 1fr); }
+  .navigationCompact :is(.sidebarRecent, .workspaceSelect, .workspaceNav section p) { display: none; }
+  .productWorkspace.navigationCompact .workspaceNav .navGroupToggle { display: none; }
+  .navigationCompact .navLabel { position: absolute; clip-path: inset(50%); inline-size: 1px; block-size: 1px; overflow: hidden; white-space: nowrap; }
+  .productWorkspace.navigationCompact .workspaceNav button { justify-content: center; }
+  .navigationCompact .sidebarNew { inline-size: 100%; font-size: 0; }
+  .navigationCompact .sidebarNew span { font-size: 1.16rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .productWorkspace, .productWorkspace *, .authShell *, .productWorkspace *::before {
+    animation: none !important; transition: none !important; scroll-behavior: auto !important;
+  }
+  .composerModel select:open::picker(select) { animation: none; }
 }
