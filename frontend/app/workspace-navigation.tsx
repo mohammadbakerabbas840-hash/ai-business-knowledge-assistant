@@ -2,11 +2,14 @@ import { interfaceCopy, type InterfaceLocale } from './interface-copy';
 
 export type WorkspaceView = 'overview' | 'chat' | 'history' | 'search' | 'documents' | 'comparison' | 'reports' | 'spreadsheet' | 'analytics' | 'feedback' | 'administration' | 'reviews';
 
-const groups: { label: 'workspace' | 'knowledge' | 'management'; links: WorkspaceView[] }[] = [
-  { label: 'workspace', links: ['overview', 'chat', 'history', 'search', 'reviews'] },
-  { label: 'knowledge', links: ['documents', 'comparison', 'reports', 'spreadsheet'] },
-  { label: 'management', links: ['analytics', 'feedback', 'administration'] },
+const groups: { label: 'workspace' | 'knowledge' | 'intelligence' | 'management'; links: WorkspaceView[] }[] = [
+  { label: 'workspace', links: ['overview', 'chat', 'history', 'search'] },
+  { label: 'knowledge', links: ['documents', 'comparison'] },
+  { label: 'intelligence', links: ['reports', 'spreadsheet'] },
+  { label: 'management', links: ['analytics', 'feedback', 'administration', 'reviews'] },
 ];
+const icons: Record<WorkspaceView, string> = { overview: '⌂', chat: '✧', history: '☰', search: '⌕', reviews: '✓',
+  documents: '▤', comparison: '▣', reports: '▧', spreadsheet: '▥', analytics: '◫', feedback: '◈', administration: '◎' };
 
 export function WorkspaceNavigation({ view, canReview, organization, onNavigate, busy, locale }: {
   view: WorkspaceView; canReview: boolean; organization: boolean; onNavigate: (view: WorkspaceView) => void; busy: boolean;
@@ -17,7 +20,8 @@ export function WorkspaceNavigation({ view, canReview, organization, onNavigate,
     {groups.map(group => <section key={group.label} aria-label={copy[group.label]}>
       <p>{copy[group.label]}</p>
       {group.links.filter(id => (canReview || !['analytics', 'feedback'].includes(id)) && (organization || id !== 'reviews')).map(id =>
-        <button key={id} type="button" disabled={busy} aria-current={view === id ? 'page' : undefined} onClick={() => onNavigate(id)}>{copy[id]}</button>)}
+        <button key={id} type="button" disabled={busy} aria-current={view === id ? 'page' : undefined} onClick={() => onNavigate(id)}>
+          <span className="navIcon" aria-hidden="true" data-icon={icons[id]} />{copy[id]}</button>)}
     </section>)}
   </nav>;
 }

@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { interfaceFormattingLocale } from './interface-copy';
 
 export type NotificationTarget = { review_id: number | null; document_id: number | null; conversation_id: number | null;
@@ -49,8 +50,8 @@ const messages = {
     document_version_published: 'نُشر إصدار من مستند' },
 };
 
-export function ReviewNotifications({ request, onOpen, locale = 'en' }: {
-  request: Request; onOpen: (target: NotificationTarget) => void; locale?: 'en' | 'ar';
+export function ReviewNotifications({ request, onOpen, locale = 'en', overviewTarget }: {
+  request: Request; onOpen: (target: NotificationTarget) => void; locale?: 'en' | 'ar'; overviewTarget?: HTMLElement | null;
 }) {
   const [inbox, setInbox] = useState<Inbox | null>(null);
   const [loading, setLoading] = useState(false);
@@ -108,6 +109,7 @@ export function ReviewNotifications({ request, onOpen, locale = 'en' }: {
   }
 
   return <>
+    {overviewTarget && createPortal(list(3), overviewTarget)}
     <details className="profileMenu" ref={bell} onToggle={event => { if (event.currentTarget.open) void refresh(); }}>
       <summary>{copy.bell}{inbox?.unread ? ' (' + number.format(inbox.unread) + ')' : ''}</summary>
       <div>{list(5)}<button type="button" onClick={() => {

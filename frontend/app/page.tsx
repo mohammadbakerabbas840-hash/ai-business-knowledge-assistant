@@ -14,6 +14,8 @@ import { AnswerFeedback, FeedbackReview, type FeedbackItem } from './feedback';
 import { BusinessReports, type ReportDraft, type ReportSummary } from './business-reports';
 import { WorkspaceSearch, type SearchKind, type SearchRequest, type SearchResults } from './workspace-search';
 import { WorkspaceNavigation, type WorkspaceView } from './workspace-navigation';
+import { ChatComposer, SourcePicker, supportedFiles, type ChatAttachment } from './chat-composer';
+import { AnswerContent } from './answer-content';
 import { interfaceCopy, interfaceFormattingLocale, interfaceLocale, type InterfaceLocale } from './interface-copy';
 import { InterfaceLanguage, translateFeature, translateInterfaceValue } from './interface-language';
 import type { FeatureCopyKey } from './interface-feature-copy';
@@ -39,14 +41,17 @@ type Document = {
   expires_on?: string | null;
 };
 type AccessDraft = { documentId: number; restricted: boolean; users: string };
-type Conversation = { id: number; title: string };
+type Conversation = { id: number; title: string; updated_at?: string };
 type Source = { id: number; document_id: string; name?: string; location: string; excerpt: string };
 type Message = { id?: number; role: string; content: string; sources?: Source[] | null; model?: string; latency_ms?: number; usage?: { total_tokens?: number } };
 type Page<T> = { data: T[]; last_page: number };
 type Model = { id: string; label: string };
-const suggestions = ['Summarize the selected documents.', 'Compare the selected documents and cite the differences.', 'ما أهم النقاط في المستندات المحددة؟'];
+type PendingUpload = { key: string; file: File; progress?: number; error?: string };
+const fileKey = (file: File) => JSON.stringify([file.name, file.size, file.lastModified]);
+const documentPrompts = ['Summarize the selected documents.', 'Extract the key facts from the selected documents.'] satisfies FeatureCopyKey[];
 
-async function api<T>(path: string, token = '', method = 'GET', body?: FormData | object, organization = '', binary = false): Promise<T> {
+async function api<T>(path: string, token = '', method = 'GET', body?: FormData | object, organization = '', binary = false,
+  onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   const locale = interfaceLocale(document.documentElement.lang);
   const copy = interfaceCopy[locale];
@@ -54,7 +59,16 @@ async function api<T>(path: string, token = '', method = 'GET', body?: FormData 
   if (token) headers.Authorization = 'Bearer ' + token;
   if (organization) headers['X-Organization-Id'] = organization;
   if (body && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
-  const response = await fetch('/api' + path, { method, headers, body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined })
+  const response = await (onProgress && body instanceof FormData ? new Promise<Response>((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open(method, '/api' + path);
+    request.timeout = 120_000;
+    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
+    request.upload.onprogress = event => { if (event.lengthComputable) onProgress(Math.round(100 * event.loaded / event.total)); };
+    request.onload = () => resolve(new Response(request.responseText, { status: request.status }));
+    request.onerror = request.ontimeout = () => reject(new Error(copy.unavailable));
+    request.send(body);
+  }) : fetch('/api' + path, { method, headers, signal, body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined }))
     .catch(() => { throw new Error(copy.unavailable); });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
@@ -66,11 +80,12 @@ async function api<T>(path: string, token = '', method = 'GET', body?: FormData 
   return binary ? (await response.blob()) as T : response.json();
 }
 
-async function allPages<T>(path: string, token: string, organization: string) {
-  const first = await api<Page<T>>(path, token, 'GET', undefined, organization);
+async function allPages<T>(path: string, token: string, organization: string, signal?: AbortSignal) {
+  const load = (url: string) => api<Page<T>>(url, token, 'GET', undefined, organization, false, undefined, signal);
+  const first = await load(path);
   const records = [...first.data];
   for (let page = 2; page <= first.last_page; page++) {
-    records.push(...(await api<Page<T>>(path + '?page=' + page, token, 'GET', undefined, organization)).data);
+    records.push(...(await load(path + '?page=' + page)).data);
   }
   return records;
 }
@@ -126,10 +141,14 @@ export default function Workspace() {
   const [analytics, setAnalytics] = useState<UsageReport | null>(null);
   const [feedback, setFeedback] = useState<FeedbackItem[] | null>(null);
   const [reports, setReports] = useState<ReportSummary[] | null>(null);
+  const [recentReports, setRecentReports] = useState<ReportSummary[]>([]);
+  const [notificationOverview, setNotificationOverview] = useState<HTMLDivElement | null>(null);
   const [reportDraft, setReportDraft] = useState<ReportDraft | null>(null);
   const [view, setView] = useState<WorkspaceView>('overview');
   const [navigationOpen, setNavigationOpen] = useState(true);
   const [showChatLibrary, setShowChatLibrary] = useState(false);
+  const [chatUploads, setChatUploads] = useState<PendingUpload[]>([]);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(true);
   const [documentSearch, setDocumentSearch] = useState('');
   const [documentStatus, setDocumentStatus] = useState('');
   const [documentSort, setDocumentSort] = useState<'recent' | 'name'>('recent');
@@ -183,12 +202,16 @@ export default function Workspace() {
   const [restrictUploads, setRestrictUploads] = useState(false);
   const [invitation, setInvitation] = useState<{ id: number; token: string; expires_at: string } | null>(null);
   const messageEnd = useRef<HTMLDivElement>(null);
+  const followThread = useRef(true);
   const fileInput = useRef<HTMLInputElement>(null);
   const revisionInput = useRef<HTMLInputElement>(null);
   const revisionTarget = useRef<number | null>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const attachButton = useRef<HTMLButtonElement>(null);
   const viewHeading = useRef<HTMLHeadingElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
   const requestLock = useRef(false);
+  const pendingDocumentIds = useRef<number[]>([]);
   const activeToken = useRef('');
   const activeOrganization = useRef('');
 
@@ -203,9 +226,11 @@ export default function Workspace() {
     setAnalytics(null);
     setFeedback(null);
     setReports(null);
+    setRecentReports([]);
     setReportDraft(null);
     setView('overview');
     setShowChatLibrary(false);
+    setChatUploads([]);
     setDocumentSearch('');
     setDocumentStatus('');
     setVersionHistory(null);
@@ -283,6 +308,12 @@ export default function Workspace() {
   useEffect(() => {
     if (!user) return;
     function keyboard(event: KeyboardEvent) {
+      if (event.key === 'Escape' && navigationOpen && window.matchMedia('(max-width: 700px)').matches
+          && !document.querySelector('dialog[open]')) {
+        setNavigationOpen(false);
+        menuButton.current?.focus();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !requestLock.current
           && !document.querySelector('dialog[open]')) {
         event.preventDefault();
@@ -292,7 +323,7 @@ export default function Workspace() {
     }
     window.addEventListener('keydown', keyboard);
     return () => window.removeEventListener('keydown', keyboard);
-  }, [user]);
+  }, [user, navigationOpen]);
 
   useEffect(() => {
     if (!token) return;
@@ -307,6 +338,9 @@ export default function Workspace() {
     ]).then(() => commit(setLibraryLoading)(false));
     api<Organization[]>('/organizations', token).then(commit(setOrganizations)).catch(commit(report));
     api<Model[]>('/models', token).then(commit(setModels)).catch(commit(report));
+    api<Page<ReportSummary>>('/reports', token, 'GET', undefined, organization)
+      .then(result => commit(setRecentReports)(result.data.slice(0, 4)))
+      .catch(reason => { if (reason instanceof Error && 'status' in reason && reason.status === 401) commit(report)(reason); });
     return () => { mounted = false; };
   }, [token, organization]);
 
@@ -333,26 +367,55 @@ export default function Workspace() {
 
   const indexing = documents.some(doc => ['pending', 'processing'].includes(doc.status));
   useEffect(() => {
+    pendingDocumentIds.current = documents.filter(doc => doc.status === 'pending' || doc.status === 'processing').map(doc => doc.id);
+  }, [documents]);
+  useEffect(() => {
     if (!token || !indexing) return;
-    let stopped = false;
+    const controller = new AbortController();
+    const active = () => !controller.signal.aborted && activeToken.current === token && activeOrganization.current === organization;
+    let offset = 0;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const records = await allPages<Document>('/documents', token, organization);
-        if (!stopped && activeToken.current === token && activeOrganization.current === organization) setDocuments(records);
-      } catch (reason) {
-        if (!stopped && activeToken.current === token && activeOrganization.current === organization) report(reason);
-      } finally {
-        if (!stopped && activeToken.current === token && activeOrganization.current === organization) {
-          timer = setTimeout(poll, 4500);
+        const ids = pendingDocumentIds.current;
+        if (!requestLock.current && ids.length) {
+          offset %= ids.length;
+          const batch = [...ids.slice(offset), ...ids.slice(0, offset)].slice(0, 3);
+          offset += batch.length;
+          const records = await Promise.all(batch.map(async id => {
+            try {
+              return [id, await api<Document>('/documents/' + id, token, 'GET', undefined, organization, false, undefined, controller.signal)] as const;
+            } catch (reason) {
+              if (reason instanceof Error && 'status' in reason && (reason.status === 403 || reason.status === 404)) return [id, null] as const;
+              throw reason;
+            }
+          }));
+          if (!active() || requestLock.current) return;
+          if (records.some(([, doc]) => doc?.status === 'ready' && doc.supersedes_id && doc.publication_state === 'published')) {
+            const refreshed = await allPages<Document>('/documents', token, organization, controller.signal);
+            if (active() && !requestLock.current) setDocuments(refreshed);
+          } else {
+            const status = new Map(records);
+            setDocuments(items => items.flatMap(item => status.has(item.id) ? status.get(item.id) ?? [] : item));
+          }
         }
+      } catch (reason) {
+        if (active()) report(reason);
+      } finally {
+        if (active()) timer = setTimeout(poll, 4500);
       }
     };
     timer = setTimeout(poll, 4500);
-    return () => { stopped = true; clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [token, indexing, organization]);
 
-  useEffect(() => { messageEnd.current?.scrollIntoView({ block: 'nearest' }); }, [messages, pendingQuestion]);
+  useEffect(() => {
+    if (followThread.current && (messages.length || pendingQuestion)) messageEnd.current?.scrollIntoView({ block: 'nearest' });
+  }, [messages, pendingQuestion, provisional]);
+
+  useEffect(() => {
+    if (user) setOnboardingDismissed(localStorage.getItem('knowledge-onboarding:' + user.id) === 'dismissed');
+  }, [user]);
 
   async function run(label: string, action: () => Promise<void>) {
     if (requestLock.current) return;
@@ -383,6 +446,10 @@ export default function Workspace() {
   const today = new Date().toISOString().slice(0, 10);
   const hasUnavailableSelection = documents.some(doc => selected.includes(doc.id)
     && (doc.publication_state === 'draft' || (doc.expires_on && doc.expires_on < today)));
+  const needsSources = selected.length === 0 && documentPrompts.some(prompt => question.trim() === t(prompt));
+  const chatBlocked = needsSources || selected.length !== ready.length || hasArchivedSelection || hasUnavailableSelection || chatUploads.length > 0;
+  const isUsableSource = (doc: Document) => doc.status === 'ready' && !doc.superseded_at
+    && doc.publication_state !== 'draft' && (!doc.expires_on || doc.expires_on >= today);
   const visibleDocuments = documents.filter(doc => (!baseFilter || String(doc.knowledge_base_id) === baseFilter)
     && (!doc.superseded_at || showPrevious || selected.includes(doc.id))
     && (!documentStatus || doc.status === documentStatus)
@@ -429,6 +496,7 @@ export default function Workspace() {
 
   async function openConversation(id: number) {
     const result = await api<Conversation & { messages: Message[]; recent_topics: string[] }>('/conversations/' + id, token, 'GET', undefined, organization);
+    followThread.current = true;
     setConversation(result.id);
     setSearchSnapshot(null);
     setRenaming(false);
@@ -440,7 +508,9 @@ export default function Workspace() {
   }
 
   function newConversation() {
+    if (requestLock.current) return;
     navigate('chat');
+    retryTurn.current = null;
     setConversation(null);
     setRenaming(false);
     setMessages([]);
@@ -472,36 +542,83 @@ export default function Workspace() {
       setView('history');
     } else {
       const report = await api<ReportDraft>('/reports/' + id, token, 'GET', undefined, organization);
-      setReports(items => [report, ...(items ?? []).filter(item => item.id !== id)]);
+      const summaries = reports ?? await allPages<ReportSummary>('/reports', token, organization);
+      setReports([report, ...summaries.filter(item => item.id !== id)]);
       setReportDraft(report);
       setView('reports');
     }
     requestAnimationFrame(() => viewHeading.current?.focus());
   }
 
+  function validateUpload(files: File[]) {
+    if (files.length > 5) throw new Error(t('Choose up to five files at a time.'));
+    if (files.some(file => file.size > 10 * 1024 * 1024)) throw new Error(t('Files must be 10 MB or smaller.'));
+    if (files.some(file => !supportedFiles.split(',').some(extension => file.name.toLowerCase().endsWith(extension)))) {
+      throw new Error(t('Choose a supported document format.'));
+    }
+  }
+
+  async function uploadDocument(file: File, { supersedes, baseId = baseFilter, onProgress }: {
+    supersedes?: number; baseId?: string; onProgress?: (percent: number) => void;
+  } = {}) {
+    const body = new FormData();
+    body.append('file', file);
+    if (supersedes !== undefined) body.append('supersedes_id', String(supersedes));
+    else {
+      if (organization && restrictUploads) body.append('restricted', '1');
+      if (baseId) body.append('knowledge_base_id', baseId);
+    }
+    const record = await api<Document>('/documents', token, 'POST', body, organization, false, onProgress);
+    if (activeToken.current === token && activeOrganization.current === organization) {
+      setDocuments(current => [record, ...current.filter(doc => doc.id !== record.id)]);
+    }
+    return record;
+  }
+
   function upload(files: File[], supersedes?: number) {
     void run('upload', async () => {
-      if (files.length > 5) throw new Error(t("Choose up to five files at a time."));
-      if (files.some(file => file.size > 10 * 1024 * 1024)) throw new Error(t("Files must be 10 MB or smaller."));
+      validateUpload(files);
       let submitted = 0;
       try {
         for (const file of files) {
-          const body = new FormData();
-          body.append('file', file);
-          if (supersedes !== undefined) body.append('supersedes_id', String(supersedes));
-          else {
-            if (organization && restrictUploads) body.append('restricted', '1');
-            if (baseFilter) body.append('knowledge_base_id', baseFilter);
-          }
-          const record = await api<Document>('/documents', token, 'POST', body, organization);
-          setDocuments(current => [record, ...current.filter(doc => doc.id !== record.id)]);
+          await uploadDocument(file, { supersedes });
           submitted++;
         }
       } finally {
-        if (submitted) setNotice(submitted === 1
-          ? 'One document submitted. Check its indexing status below.'
-          : `${submitted} documents submitted. Check their indexing status below.`);
+        if (submitted) setNotice(t('Documents submitted. Check their indexing status in the library.'));
       }
+    });
+  }
+
+  function attach(files: File[], retryKey?: string) {
+    void run('chat-upload', async () => {
+      validateUpload(files);
+      const queued = [...new Map(files.map(file => [fileKey(file), file])).entries()]
+        .filter(([key]) => key === retryKey || !chatUploads.some(item => item.key === key));
+      if (selected.length + chatUploads.filter(item => item.key !== retryKey).length + queued.length > 20) {
+        throw new Error(t('Select up to 20 documents.'));
+      }
+      setChatUploads(current => [...current.filter(item => item.key !== retryKey), ...queued.map(([key, file]) => ({ key, file }))]);
+      for (const [key, file] of queued) {
+        const update = (updateItem: Partial<PendingUpload>) => setChatUploads(items => items.map(item => item.key === key ? { ...item, ...updateItem } : item));
+        try {
+          update({ progress: 0 });
+          const record = await uploadDocument(file, { baseId: '', onProgress: progress => update({ progress }) });
+          if (activeToken.current !== token || activeOrganization.current !== organization) return;
+          setSelected(ids => ids.includes(record.id) ? ids : [...ids, record.id]);
+          setChatUploads(items => items.filter(item => item.key !== key));
+        } catch (reason) {
+          if (reason instanceof Error && 'status' in reason && reason.status === 401) throw reason;
+          update({ error: reason instanceof Error ? reason.message : copy.unexpected });
+        }
+      }
+    });
+  }
+
+  function retryIndex(id: number) {
+    void run('retry-' + id, async () => {
+      const updated = await api<Document>('/documents/' + id + '/retry', token, 'POST', undefined, organization);
+      setDocuments(current => current.map(record => record.id === updated.id ? updated : record));
     });
   }
 
@@ -511,10 +628,19 @@ export default function Workspace() {
   }
 
   function sendQuestion(text: string) {
-    if (!text || hasArchivedSelection || hasUnavailableSelection) return;
+    if (!text || chatBlocked || requestLock.current) return;
+    followThread.current = true;
+    const fromHome = view === 'overview';
+    if (fromHome) {
+      setConversation(null);
+      setMessages([]);
+      setTopics([]);
+      setRenaming(false);
+      setView('chat');
+    }
     void run('chat', async () => {
       const controller = new AbortController();
-      const turn = { question: text, document_ids: ready, conversation_id: conversation, ...(model ? { model } : {}) };
+      const turn = { question: text, document_ids: ready, conversation_id: fromHome ? null : conversation, ...(model ? { model } : {}) };
       const signature = JSON.stringify(turn);
       if (retryTurn.current?.signature !== signature) retryTurn.current = { signature, id: crypto.randomUUID() };
       activeChat.current = controller;
@@ -550,8 +676,8 @@ export default function Workspace() {
     <option value="en" lang="en">English</option><option value="ar" lang="ar">العربية</option>
   </select></label>;
 
-  if (loading) return <main className="authShell"><p role="status">{copy.opening}</p></main>;
-  if (!user) return <main className="authShell">
+  if (loading) return <main className="authShell" data-theme={dark ? 'dark' : 'light'}><p role="status">{copy.opening}</p></main>;
+  if (!user) return <main className="authShell" data-theme={dark ? 'dark' : 'light'}>
     <section className="authIntro"><Brand locale={locale} /><span className="eyebrow">{copy.company}</span>
       <h1>{copy.heroStart}<br />{copy.heroEnd}</h1><p>{copy.heroDescription}</p>
     </section>
@@ -574,15 +700,59 @@ export default function Workspace() {
   const selectableModels = organization ? models.filter(option => !option.id.startsWith('gemini/')) : models;
   const mayManage = !organization || current?.role === 'owner' || current?.role === 'manager';
   const memberPath = '/organizations/' + organization + '/members';
-  const libraryVisible = view === 'documents' || (view === 'chat' && showChatLibrary);
+  const libraryVisible = view === 'documents';
   const processingUpdates = documents.filter(doc => ['pending', 'processing', 'failed'].includes(doc.status));
+  const modelPicker = pinnedModel ? <span className="model">{t('Workspace model')}{' '}{pinnedModel}</span>
+    : selectableModels.length > 0 && <label className="model">{t('Model')}<select disabled={!!busy} value={model} onChange={event => setModel(event.target.value)}>
+      <option value="">{t('Default')}</option>{selectableModels.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+    </select></label>;
+  const removeSource = (id: number) => setSelected(ids => ids.filter(value => value !== id));
+  const attachments: ChatAttachment[] = [
+    ...chatUploads.map(item => ({ key: item.key, name: item.file.name,
+      status: item.error ? t('Upload failed') : item.progress === undefined ? t('Waiting to upload') : t('Uploading…'),
+      error: item.error, progress: item.error ? undefined : item.progress,
+      remove: () => setChatUploads(items => items.filter(entry => entry.key !== item.key)),
+      retry: item.error ? () => attach([item.file], item.key) : undefined })),
+    ...selected.map(id => {
+      const doc = documents.find(item => item.id === id);
+      return { key: 'document-' + id, name: doc?.name ?? t('Document'),
+        status: busy === 'retry-' + id ? t('Retrying…') : doc && (doc.status !== 'ready' || isUsableSource(doc))
+          ? documentStatusLabel[doc.status] : t('Unavailable'),
+        error: doc?.error ? translateInterfaceValue(locale, doc.error) : undefined,
+        remove: () => removeSource(id), retry: mayManage && doc?.status === 'failed' ? () => retryIndex(id) : undefined };
+    }),
+  ];
+  const composeQuestion = <ChatComposer question={question} input={composer} attachButton={attachButton} busy={!!busy || libraryLoading}
+    streaming={busy === 'chat'} blocked={chatBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.') : undefined}
+    attachments={attachments} canUpload={mayManage} t={t}
+    onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={() => setShowChatLibrary(true)}
+    onStop={() => activeChat.current?.abort()} />;
+  const startPrompt = (prompt: FeatureCopyKey) => {
+    setQuestion(t(prompt));
+    if (view !== 'chat') navigate('chat');
+    requestAnimationFrame(() => composer.current?.focus());
+  };
+  const quickActions: { icon: string; title: FeatureCopyKey; detail: FeatureCopyKey; action: () => void }[] = [
+    { icon: '✧', title: 'Ask AI', detail: 'Get an answer with citations.', action: () => { navigate('chat'); requestAnimationFrame(() => composer.current?.focus()); } },
+    ...(mayManage ? [{ icon: '↥', title: 'Upload documents' as const, detail: 'Attach files and start indexing.' as const, action: () => attachButton.current?.click() }] : []),
+    { icon: '▤', title: 'Summarize a file', detail: 'Pull out the main points.', action: () => startPrompt('Summarize the selected documents.') },
+    { icon: '▣', title: 'Compare documents', detail: 'Review differences side by side.', action: () => navigate('comparison') },
+    { icon: '▥', title: 'Analyze data', detail: 'Calculate and chart spreadsheet results.', action: () => navigate('spreadsheet') },
+    { icon: '▧', title: 'Generate a report', detail: 'Draft a report from workspace sources.', action: () => navigate('reports') },
+    { icon: '⌕', title: 'Search the knowledge base', detail: 'Find documents and conversations.', action: () => navigate('search') },
+  ];
   return <InterfaceLanguage.Provider value={locale}><div className={'workspace productWorkspace' + (!navigationOpen ? ' navigationClosed' : '')}
     data-theme={dark ? 'dark' : 'light'}>
     <a className="skipToContent" href="#workspace-heading">{copy.skip}</a>
-    <header><div className="headerStart"><button type="button" onClick={() => setNavigationOpen(value => !value)}
+    <header><div className="headerStart"><button type="button" ref={menuButton} onClick={() => {
+      setNavigationOpen(!navigationOpen);
+      if (!navigationOpen && window.matchMedia('(max-width: 700px)').matches) requestAnimationFrame(() => {
+        document.querySelector<HTMLButtonElement>('#workspace-sidebar .sidebarNew:not(:disabled)')?.focus();
+      });
+    }}
       aria-controls="workspace-sidebar" aria-expanded={navigationOpen}>{copy.menu}</button><Brand locale={locale} /></div>
       <div className="account"><button type="button" disabled={!!busy} onClick={() => navigate('search')}>{copy.search} <kbd dir="ltr">Ctrl K</kbd></button>
-        <ReviewNotifications key={user.id + ':' + organization} request={requestReview} locale={locale}
+        <ReviewNotifications key={user.id + ':' + organization} request={requestReview} locale={locale} overviewTarget={notificationOverview}
           onOpen={target => {
             if (requestLock.current) return;
             if (target.review_id !== null) {
@@ -627,6 +797,7 @@ export default function Workspace() {
       </div>
     </header>
     <aside className="history" id="workspace-sidebar" aria-label={copy.sidebar} hidden={!navigationOpen}>
+      <button type="button" className="primary sidebarNew" disabled={!!busy} onClick={newConversation}><span aria-hidden="true">＋</span> {t('New conversation')}</button>
       <label className="workspaceSelect">{copy.workspace}
         <select value={organization} disabled={!!busy} onChange={event => switchWorkspace(event.target.value)}>
           <option value="">{copy.personal}</option>
@@ -634,27 +805,42 @@ export default function Workspace() {
         </select>
       </label>
       <WorkspaceNavigation view={view} canReview={mayManage} organization={!!organization} onNavigate={navigate} busy={!!busy} locale={locale} />
+      {!historySearch && history.length > 0 && <section className="sidebarRecent"><h2>{t('Recent conversations')}</h2>
+        {history.slice(0, 4).map(item => <button type="button" key={item.id} className="historyItem" disabled={!!busy}
+          aria-current={conversation === item.id ? 'true' : undefined} onClick={() => void run('history', () => openConversation(item.id))}>
+          <bdi>{item.title}</bdi></button>)}
+      </section>}
     </aside>
-    <main className="chat" id="workspace-content">
+    <main className={'chat workspaceMain view-' + view} id="workspace-content">
       <div className="chatTitle"><div><p className="workspaceName" dir="auto">{current?.name ?? copy.personalWorkspace}</p>
         <h1 id="workspace-heading" ref={viewHeading} tabIndex={-1}>{copy[view]}</h1></div>
         {view === 'chat' && <div className="chatActions">
-          <button type="button" disabled={!!busy} onClick={newConversation}>{t("New conversation")}</button>
+          {!navigationOpen && <button type="button" disabled={!!busy} onClick={newConversation}>{t("New conversation")}</button>}
           {conversation !== null && <button type="button" disabled={!!busy} aria-expanded={renaming}
             onClick={() => setRenaming(value => !value)}>{t("Rename conversation")}</button>}
-          <button type="button" aria-expanded={showChatLibrary} aria-controls="document-library"
-            onClick={() => setShowChatLibrary(value => !value)}>{t("Sources")}{ready.length ? ' (' + ready.length + ')' : ''}</button>
+          {modelPicker}
         </div>}
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="notice" role="status">{notice}</p>}
       {view === 'overview' && <div className="overview">
-        <section className="overviewWelcome">
-          <div><h2>{t("Welcome,")}{' '}<bdi>{user.name}</bdi></h2><p>{t("Ask a question, review its sources, or manage your workspace documents.")}</p></div>
-          <div className="chatActions"><button type="button" className="primary" disabled={!!busy} onClick={() => navigate('chat')}>{t("Open AI Assistant")}</button>
-            <button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{mayManage ? (t("Upload documents")) : (t("Browse documents"))}</button></div>
+        <section className="overviewWelcome homeHero">
+          <span className="mark large" aria-hidden="true">✦</span>
+          <h2>{t('Welcome,')}{' '}<bdi>{user.name}</bdi></h2>
+          <p>{t('Ask a question, review its sources, or manage your workspace documents.')}</p>
+          {composeQuestion}
         </section>
-        {libraryLoading ? <p role="status">{t("Loading workspace totals…")}</p> : <dl className="overviewMetrics">
+        <section className="homeActions" aria-label={t('Quick actions')}>{quickActions.map(item => <button key={item.title} type="button"
+          disabled={!!busy || (item.title === 'Upload documents' && libraryLoading)} onClick={item.action}>
+          <span className="actionIcon" aria-hidden="true">{item.icon}</span><span><strong>{t(item.title)}</strong><small>{t(item.detail)}</small></span>
+        </button>)}</section>
+        {mayManage && !onboardingDismissed && !libraryLoading && documents.length === 0 && <section className="onboardingCard">
+          <div><h2>{t('Get started with a document')}</h2><p>{t('Attach a file, wait until it is ready, then ask a question and open a citation to check the answer.')}</p></div>
+          <button type="button" onClick={() => {
+            localStorage.setItem('knowledge-onboarding:' + user.id, 'dismissed'); setOnboardingDismissed(true);
+          }}>{t('Dismiss')}</button>
+        </section>}
+        {libraryLoading ? <div className="loadingSkeleton" role="status"><span className="visuallyHidden">{t("Loading workspace totals…")}</span></div> : <dl className="overviewMetrics">
           <div><dt>{t("Documents")}</dt><dd>{numeric.format(documents.filter(item => !item.superseded_at).length)}</dd></div>
           <div><dt>{t("Ready to query")}</dt><dd>{numeric.format(documents.filter(item => !item.superseded_at && item.status === 'ready'
             && item.publication_state !== 'draft' && (!item.expires_on || item.expires_on >= today)).length)}</dd></div>
@@ -673,6 +859,17 @@ export default function Workspace() {
               <span dir="auto">{item.name}</span> <span className={'status ' + item.status}>{documentStatusLabel[item.status]}</span>
             </li>)}</ul> : <p className="muted">{t("Upload a document and wait for it to become ready before asking a question.")}</p>}
             <button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{t("View documents")}</button>
+          </section>
+          <section><h2>{t('Recent reports')}</h2>
+            {(reports ?? recentReports).length > 0 ? <ul>{(reports ?? recentReports).slice(0, 4).map(item => <li key={item.id}>
+              <button type="button" disabled={!!busy} onClick={() => void run('open-report', () => openSearchResult('reports', item.id))}><bdi>{item.title}</bdi></button>
+            </li>)}</ul> : <p className="muted">{t('No reports have been generated yet.')}</p>}
+            <button type="button" disabled={!!busy} onClick={() => navigate('reports')}>{copy.reports}</button>
+          </section>
+          <section><h2>{t('Workspace activity')}</h2><div ref={setNotificationOverview} />
+            {processingUpdates.length > 0 && <ul>{processingUpdates.slice(0, 4).map(doc => <li key={doc.id}>
+              <bdi>{doc.name}</bdi> <span className={'status ' + doc.status}>{documentStatusLabel[doc.status]}</span>
+            </li>)}</ul>}
           </section>
         </div>
       </div>}
@@ -800,7 +997,16 @@ export default function Workspace() {
       <label className="historySearch">{t("Search conversations")}<input type="search" maxLength={120} disabled={busy === 'history-page'} value={historySearch} onChange={event => setHistorySearch(event.target.value)} /></label>
       {historyLoading && <p className="muted" role="status">{t("Loading conversations…")}</p>}
       {!historyLoading && history.length === 0 && <p className="muted">{historySearch ? (t("No matching conversations.")) : (t("Your saved conversations will appear here."))}</p>}
-      {!historyLoading && history.map(item => <button dir="auto" className="historyItem" key={item.id} aria-current={conversation === item.id ? 'true' : undefined} disabled={!!busy} onClick={() => void run('history', () => openConversation(item.id))}>{item.title}</button>)}
+      {!historyLoading && history.map((item, index) => {
+        const date = item.updated_at ? new Date(item.updated_at) : null;
+        const preceding = history[index - 1]?.updated_at;
+        return <div key={item.id}>
+          {date && !Number.isNaN(date.getTime()) && (!preceding || new Date(preceding).toDateString() !== date.toDateString()) &&
+            <h2 className="historyDate">{new Intl.DateTimeFormat(interfaceFormattingLocale(locale), { dateStyle: 'medium' }).format(date)}</h2>}
+          <button dir="auto" className="historyItem" aria-current={conversation === item.id ? 'true' : undefined} disabled={!!busy}
+            onClick={() => void run('history', () => openConversation(item.id))}>{item.title}</button>
+        </div>;
+      })}
       {!historyLoading && historyPage < historyLastPage && <button disabled={!!busy} onClick={() => void run('history-page', async () => {
         const page = historyPage + 1;
         const result = await api<Page<Conversation>>('/conversations?' + new URLSearchParams({ q: historySearch.trim(), page: String(page) }),
@@ -838,7 +1044,7 @@ export default function Workspace() {
         request={requestReview} />}
       </section>}
       {view === 'comparison' && <div className="comparisonToolbar">
-        <button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{t("Select documents")}</button>
+        <button type="button" disabled={!!busy} onClick={() => setShowChatLibrary(true)}>{t("Select documents")}</button>
         <button type="button" disabled={!!busy || ready.length < 2 || ready.length > 5}
           onClick={() => void run('compare', async () => setComparison(await requestComparison(ready.map(String))))}>
           {busy === 'compare' ? (t("Comparing…")) : (t("Compare selected documents"))}
@@ -894,7 +1100,7 @@ export default function Workspace() {
           const candidates = await allPages<object>('/feedback/evaluation-candidates', token, organization);
           downloadJson('evaluation-candidates.json', { candidates });
         })} />}
-      {view === 'reports' && <div className="comparisonToolbar"><button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{t("Select report sources")}</button></div>}
+      {view === 'reports' && <div className="comparisonToolbar"><button type="button" disabled={!!busy} onClick={() => setShowChatLibrary(true)}>{t("Select report sources")}</button></div>}
       {view === 'reports' && reports && <BusinessReports reports={reports} draft={reportDraft} busy={!!busy}
         selected={hasArchivedSelection || hasUnavailableSelection ? 0 : ready.length}
         onClose={() => { setReportDraft(null); navigate('overview'); }}
@@ -944,24 +1150,37 @@ export default function Workspace() {
         <button disabled={!!busy}>{t("Save title")}</button>
         <button type="button" disabled={!!busy} onClick={() => setRenaming(false)}>{t("Cancel")}</button>
       </form>}
-      <div className="chatOptions">{pinnedModel ? <span className="model">{t("Workspace model")}{' '}{pinnedModel}</span> : selectableModels.length > 0 && <label className="model">{t("Model")}<select disabled={!!busy} value={model} onChange={event => setModel(event.target.value)}>
-        <option value="">{t("Default")}</option>{selectableModels.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-      </select></label>}</div>
-      <div className="thread" role="log" aria-label={t("Conversation")} aria-live="polite">
+      <div className="thread" role="log" aria-label={t("Conversation")} aria-live="polite" tabIndex={0}
+        onScroll={event => {
+          const thread = event.currentTarget;
+          followThread.current = thread.scrollHeight - thread.clientHeight - thread.scrollTop < 72;
+        }}>
         {!messages.length && !pendingQuestion && <div className="welcome">
-          <span className="mark large" aria-hidden="true">✦</span><h2>{t("What would you like to know?")}</h2>
-        <p>{t("Choose sources for a company question. Open a citation under the answer to verify the evidence.")}</p>
-          <div className="suggestions">{suggestions.map(prompt => <button key={prompt} dir="auto" onClick={() => { setQuestion(prompt); composer.current?.focus(); }}>{prompt}</button>)}</div>
+          <span className="mark large" aria-hidden="true">✦</span><h2>{t('What would you like to explore?')}</h2>
+          <p>{t('Ask questions about your documents and open citations to verify the evidence.')}</p>
+          <div className="suggestions">{[
+            ['Summarize a file', 'Summarize the selected documents.'],
+            ['Extract key information', 'Extract the key facts from the selected documents.'],
+            ['Company policies', 'What is our annual leave policy?'],
+          ].map(([label, prompt]) => <button type="button" key={label} onClick={() => startPrompt(prompt as FeatureCopyKey)}>{t(label as FeatureCopyKey)}</button>)}
+            <button type="button" onClick={() => navigate('comparison')}>{t('Compare documents')}</button>
+            <button type="button" onClick={() => navigate('spreadsheet')}>{t('Analyze data')}</button>
+            <button type="button" onClick={() => navigate('reports')}>{t('Generate a report')}</button>
+          </div>
         </div>}
         {messages.map((message, index) => <article className={'message ' + message.role} key={index}>
           <strong>{message.role === 'user' ? (t("You")) : (t("Assistant"))}</strong>
-          <p dir="auto">{message.content}</p>
+          {message.role === 'assistant' ? <AnswerContent text={message.content} citations={message.sources?.map(source => source.id) ?? []}
+            onCitation={id => {
+              const source = message.sources?.find(item => item.id === id);
+              if (source) setPreviewTarget({ id: Number(source.document_id), location: source.location, excerpt: source.excerpt });
+            }} /> : <p dir="auto">{message.content}</p>}
           {message.role === 'assistant' && <button type="button" onClick={async () => {
             try { await navigator.clipboard.writeText(message.content); setNotice(t("Response copied.")); }
             catch { setError(t("The clipboard is unavailable in this browser.")); }
           }}>{t("Copy response")}</button>}
           {message.role === 'assistant' && index === messages.length - 1 && messages[index - 1]?.role === 'user'
-            && <button type="button" disabled={!!busy || hasArchivedSelection || hasUnavailableSelection} onClick={() => {
+            && <button type="button" disabled={!!busy || chatBlocked} onClick={() => {
               retryTurn.current = null;
               const previous = messages[index - 1].content;
               setQuestion(previous);
@@ -976,29 +1195,22 @@ export default function Workspace() {
               await api('/conversations/' + conversation + '/messages/' + message.id + '/feedback', token, 'PUT', draft, organization);
               setSubmittedFeedback(ids => [...ids, message.id!]);
             })} />}
-          {!!message.sources?.length && <div className="sources">{message.sources.map(source => <details key={source.id}>
+          {!!message.sources?.length && <section className="sources" aria-label={t('Supporting evidence')}><h3>{t('Supporting evidence')}</h3>{message.sources.map(source => <details key={source.id}>
             <summary>[{source.id}] {source.name || documents.find(doc => String(doc.id) === source.document_id)?.name || (t("Document") + " ") + source.document_id} · {source.location}</summary>
             <p dir="auto">{source.excerpt}</p>
             <button type="button" onClick={() => setPreviewTarget({ id: Number(source.document_id), location: source.location, excerpt: source.excerpt })}>{t("Open cited passage")}</button>
-          </details>)}</div>}
+          </details>)}</section>}
         </article>)}
         {pendingQuestion && <article className="message user"><strong>{t("You")}</strong><p dir="auto">{pendingQuestion}</p></article>}
-        <div ref={messageEnd} />
-      </div>
-      {pendingQuestion && <section className="message assistant" aria-label={t("Provisional answer")}>
+      {pendingQuestion && <section className="message assistant provisionalAnswer" aria-label={t("Provisional answer")}>
         <p role="status">{chatStage === 'verifying' ? (t("Verifying the answer and its sources…"))
           : chatStage === 'generating' ? (t("Generating a provisional answer…")) : (t("Finding authorized evidence…"))}</p>
         {provisional.map((claim, index) => <p key={index} dir="auto">{claim}</p>)}
       </section>}
+        <div ref={messageEnd} />
+      </div>
       {topics.length > 0 && <details className="recentTopics"><summary>{t("Recent topics")}</summary><ul>{topics.map(topic => <li key={topic} dir="auto">{topic}</li>)}</ul></details>}
-      <form className="composer" onSubmit={ask}>
-        <label htmlFor="question">{t("Your question")}</label>
-        <textarea id="question" ref={composer} dir="auto" rows={3} maxLength={4000} value={question} disabled={busy === 'chat'} onChange={event => setQuestion(event.target.value)} placeholder={t("What is our annual leave policy?")} />
-        <div className="composerFooter"><span>{hasArchivedSelection || hasUnavailableSelection ? (t("Chat needs current, published, unexpired documents.")) : ready.length ? ready.length + (" " + t("selected")) : (t("No documents selected"))}</span>
-          {busy === 'chat' ? <button type="button" onClick={() => activeChat.current?.abort()}>{t("Stop generation")}</button>
-            : <button className="primary" disabled={!!busy || !question.trim() || hasArchivedSelection || hasUnavailableSelection}>{t("Send question")}</button>}
-        </div>
-      </form>
+      <div className="composerDock">{composeQuestion}<p className="composerDisclaimer">{t('Verify generated answers against their sources.')}</p></div>
       </>}
     {libraryVisible && <section className={'library' + (view === 'documents' ? ' fullLibrary' : ' chatLibrary')} id="document-library" aria-label={t("Document library")}>
       <h2>{t("Document library")}</h2>
@@ -1041,12 +1253,12 @@ export default function Workspace() {
       </details>}
       {organization && mayManage && <label className="restrictUploads">
         <input type="checkbox" checked={restrictUploads} disabled={!!busy} onChange={event => setRestrictUploads(event.target.checked)} />{t("Restrict new uploads")}</label>}
-      <input type="file" multiple hidden ref={fileInput} accept=".pdf,.docx,.csv,.txt,.xlsx,.pptx,.md,.markdown" onChange={event => {
+      <input type="file" multiple hidden ref={fileInput} accept={supportedFiles} onChange={event => {
         const files = Array.from(event.target.files ?? []);
         event.target.value = '';
         if (files.length) upload(files);
       }} />
-      <input type="file" hidden ref={revisionInput} accept=".pdf,.docx,.csv,.txt,.xlsx,.pptx,.md,.markdown" onChange={event => {
+      <input type="file" hidden ref={revisionInput} accept={supportedFiles} onChange={event => {
         const file = event.target.files?.[0];
         const target = revisionTarget.current;
         event.target.value = '';
@@ -1138,10 +1350,8 @@ export default function Workspace() {
           <button type="button" disabled={!!busy} onClick={() => setAccessDraft(null)}>{t("Cancel")}</button>
         </form>}
         {doc.error && <p className="muted" dir="auto">{translateInterfaceValue(locale, doc.error)}</p>}
-        {mayManage && ['failed', 'ready'].includes(doc.status) && <button type="button" disabled={!!busy} onClick={() => void run('retry', async () => {
-          const updated = await api<Document>('/documents/' + doc.id + '/retry', token, 'POST', undefined, organization);
-          setDocuments(current => current.map(record => record.id === updated.id ? updated : record));
-        })}>{doc.status === 'failed' ? (t("Retry indexing")) : (t("Reindex"))}</button>}
+        {mayManage && ['failed', 'ready'].includes(doc.status) && <button type="button" disabled={!!busy} onClick={() => retryIndex(doc.id)}>
+          {doc.status === 'failed' ? (t("Retry indexing")) : (t("Reindex"))}</button>}
         {mayManage && <button type="button" className="remove" disabled={!!busy} onClick={() => {
           if (!window.confirm(t('Delete {document}? This removes the uploaded file and its index.').replace('{document}', () => `\u2068${doc.name}\u2069`))) return;
           void run('delete', async () => {
@@ -1154,6 +1364,14 @@ export default function Workspace() {
       </div>)}</div>
     </section>}
     </main>
+    {showChatLibrary && <SourcePicker documents={documents.filter(item => !item.superseded_at).sort((a, b) => b.id - a.id)} bases={bases}
+      selected={selected} loading={libraryLoading} number={numeric}
+      label={id => {
+        const doc = documents.find(item => item.id === id);
+        return !doc || (doc.status === 'ready' && !isUsableSource(doc)) ? t('Unavailable') : documentStatusLabel[doc.status];
+      }} canSelect={id => selected.length + chatUploads.length < 20 && documents.some(item => item.id === id && isUsableSource(item))}
+      onSelect={(id, value) => { if (value) setSelected(ids => ids.includes(id) ? ids : [...ids, id]); else removeSource(id); }}
+      close={() => setShowChatLibrary(false)} t={t} />}
     {previewTarget && <DocumentPreview target={previewTarget} load={loadPreview} close={() => setPreviewTarget(null)} locale={locale} />}
     {discussionId !== null && <DiscussionDialog key={organization + ':' + discussionId}
       path={'/documents/' + discussionId + '/comments'} title={t("Document discussion")} name={documents.find(item => item.id === discussionId)?.name ?? ''}
