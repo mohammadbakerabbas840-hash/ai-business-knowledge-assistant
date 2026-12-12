@@ -33,7 +33,7 @@ from query_router import Intent, Route, calculate, classify
 from comparison import compare_documents
 from report_export import ReportExport, render_report
 from provider_config import GEMINI_PREFIX, OPENAI_ENDPOINT, provider_settings
-from provider_api import LIMITS, call_provider, correlation, stream_provider, transport
+from provider_api import LIMITS, ProviderError, call_provider, correlation, resolved_model, stream_provider, transport
 
 
 @asynccontextmanager
@@ -564,7 +564,23 @@ def chat_stream(request: Question, x_allow_provider: bool = Header(default=False
                              headers={"Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"})
 
 
+class MissingDocumentIndex(HTTPException):
+    def __init__(self, document_ids: list[str], *, streaming: bool):
+        super().__init__(409 if streaming else 422, "Selected documents need indexing for the current retrieval mode")
+        self.document_ids = document_ids
+
+
 async def chat_stream_events(request: Question, allow_provider: bool, required_model: str | None, *, preparation_interval=0.2):
+    try:
+        async with aclosing(prepared_chat_events(request, allow_provider, required_model, preparation_interval)) as events:
+            async for event in events:
+                yield event
+    except (asyncio.CancelledError, GeneratorExit) as error:
+        logger.info("rag.chat_stream_closed request_id=%s exception=%s", request_id.get(), type(error).__name__)
+        raise
+
+
+async def prepared_chat_events(request, allow_provider, required_model, preparation_interval):
     yield chat_event("heartbeat", {})
     preparation = asyncio.create_task(asyncio.to_thread(answer_question, request, allow_provider, required_model, streaming=True))
     try:
@@ -573,8 +589,13 @@ async def chat_stream_events(request: Question, allow_provider: bool, required_m
             if not done:
                 yield chat_event("heartbeat", {})
         result = preparation.result()
+    except MissingDocumentIndex as error:
+        logger.info("rag.index_missing request_id=%s count=%d", request_id.get(), len(error.document_ids))
+        yield chat_event("error", {"status": error.status_code, "code": "document_index_missing",
+                                   "document_ids": error.document_ids})
+        return
     except HTTPException as error:
-        yield chat_event("error", {"status": error.status_code})
+        yield chat_event("error", {"status": error.status_code, **({"code": error.code} if isinstance(error, ProviderError) else {})})
         return
     finally:
         if not preparation.done():
@@ -582,6 +603,7 @@ async def chat_stream_events(request: Question, allow_provider: bool, required_m
             with suppress(asyncio.CancelledError):
                 await preparation
     if isinstance(result, dict):
+        logger.info("rag.chat_final request_id=%s model=%s", request_id.get(), result.get("model"))
         yield chat_event("final", result)
         return
     async with aclosing(with_heartbeats(result)) as events:
@@ -634,7 +656,9 @@ async def generation_events(settings, payload, sources, finalize):
             async for delta, usage in stream:
                 if usage is not None:
                     yield chat_event("status", {"stage": "verifying"})
-                    yield chat_event("final", finalize(buffer, usage))
+                    answer = finalize(buffer, usage)
+                    logger.info("rag.chat_final request_id=%s model=%s", request_id.get(), answer.get("model"))
+                    yield chat_event("final", answer)
                     return
                 buffer += delta
                 if len(buffer) > 48_000:
@@ -654,12 +678,20 @@ async def generation_events(settings, payload, sources, finalize):
                         break
                     cursor = end
                     checks += 1
-                    provisional, _ = checked_claims({"claims": [claim]}, sources)
+                    try:
+                        provisional, _ = checked_claims({"claims": [claim]}, sources)
+                    except ValueError:
+                        # Reject this provisional claim and still require terminal verification.
+                        logger.info("rag.provisional_rejected request_id=%s model=%s", request_id.get(), payload.get("model"))
+                        continue
                     if provisional and not settings.contains_key(provisional[0]):
                         yield chat_event("claim", {"text": provisional[0]})
         raise HTTPException(502, "AI provider stream ended early")
     except (HTTPException, ValueError) as error:
-        yield chat_event("error", {"status": getattr(error, "status_code", 502)})
+        logger.info("rag.generation_failed request_id=%s model=%s status=%s exception=%s",
+                    request_id.get(), payload.get("model"), getattr(error, "status_code", 502), type(error).__name__)
+        yield chat_event("error", {"status": getattr(error, "status_code", 502),
+                                   **({"code": error.code} if isinstance(error, ProviderError) else {})})
 
 
 def answer_question(request: Question, x_allow_provider: bool, x_required_model: str | None,
@@ -702,6 +734,8 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         raise HTTPException(422, "The model is not approved for this workspace")
     model = pinned or request.model or available[0]
     if model not in available:
+        if streaming:
+            raise ProviderError("provider_model_unavailable", 422)
         raise HTTPException(422, "The selected model is unavailable")
     db = database()
     try:
@@ -710,8 +744,9 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
                           [request.owner_id, *request.document_ids, embedding_model()]).fetchall()
     finally:
         db.close()
-    if {row["document"] for row in rows} != set(request.document_ids):
-        raise HTTPException(422, "Selected documents need indexing for the current retrieval mode")
+    missing = sorted(set(request.document_ids) - {row["document"] for row in rows})
+    if missing:
+        raise MissingDocumentIndex(missing, streaming=streaming)
     history = request.history[-2:] if route.intent == Intent.FOLLOW_UP or route.contextual else []
     if route.document_position is not None:
         referenced = request.document_ids[route.document_position - 1]
@@ -781,7 +816,7 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
             {"role": "user", "content": json.dumps({"question": request.question, "previous_questions_for_context": history, "sources": sources}, ensure_ascii=False)}],
         "response_format": {"type": "json_object"}, "temperature": 0.2, "max_completion_tokens": 1200}
 
-    def finalize(text, raw_usage):
+    def finalize(text, raw_usage, reported_model=None):
         verification_started = time.monotonic()
         try:
             rendered, cited = checked_claims(json.loads(text), sources)
@@ -794,8 +829,10 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
                     request_id.get(), (generation_start - started) * 1000, (time.monotonic() - generation_start) * 1000,
                     len(ordered), len(cited))
         usage = raw_usage if isinstance(raw_usage, dict) else {}
+        actual_model = resolved_model(settings, model, reported_model or usage.get("_reported_model"))
         return routed({"answer": "\n\n".join(rendered) if rendered else abstention(request.question), "sources": cited,
-                       "model": model, "usage": {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                       "model": actual_model, **({"configured_model": model} if actual_model != model else {}),
+                       "usage": {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
                                                  if type(usage.get(key)) is int and usage[key] >= 0}},
                       "answered" if cited else "insufficient_evidence")
 
@@ -806,7 +843,7 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         text = response["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
         raise HTTPException(502, "AI provider returned invalid citations") from None
-    return finalize(text, response.get("usage"))
+    return finalize(text, response.get("usage"), response.get("model"))
 
 
 def select_context(ordered):

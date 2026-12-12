@@ -6,9 +6,11 @@ use App\Models\BusinessReport;
 use App\Models\Document;
 use App\Models\Organization;
 use Generator;
+use GuzzleHttp\Psr7\Exception\TimeoutException;
 use GuzzleHttp\Psr7\Utils;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
@@ -248,15 +250,20 @@ class AiService
         $body = $response->toPsrResponse()->getBody();
         $deadline = hrtime(true) + 165_000_000_000;
         try {
+            Log::info('knowledge.chat_upstream', [
+                'request_id' => request()->attributes->get('request_id'),
+                'status' => $response->status(),
+            ]);
             abort_if($response->failed(), in_array($response->status(), [403, 422, 504], true) ? $response->status() : 503);
             abort_unless(str_starts_with($response->header('Content-Type'), 'application/x-ndjson'), 502);
             $dataEvents = 0;
-            for ($count = 0; $count < 512 && ! $body->eof(); $count++) {
+            for ($count = 0; $count < 1024 && ! $body->eof(); $count++) {
                 abort_if(hrtime(true) >= $deadline, 504);
                 $line = Utils::readLine($body, 131_072);
                 if ($line === '') {
                     break;
                 }
+                abort_unless(str_ends_with($line, "\n"), 502, 'incomplete_upstream_frame');
                 $event = json_decode($line, true);
                 abort_unless(is_array($event), 502);
                 if (($event['type'] ?? null) !== 'heartbeat') {
@@ -281,12 +288,31 @@ class AiService
                         return;
                     case 'error':
                         $status = $event['status'] ?? null;
+                        $code = $event['code'] ?? null;
+                        if ($status === 409 && $code === 'document_index_missing') {
+                            $missing = $event['document_ids'] ?? null;
+                            abort_unless(is_array($missing) && array_is_list($missing) && $missing !== []
+                                && count($missing) <= count($documentIds)
+                                && array_all($missing, fn ($id) => is_string($id) && in_array($id, array_map('strval', $documentIds), true)), 502);
+                            yield ['type' => 'error', 'status' => 409, 'code' => $code, 'document_ids' => $missing];
+
+                            return;
+                        }
+                        if (in_array($status, [422, 502], true) && in_array($code, [
+                            'provider_credentials', 'provider_model_unavailable', 'provider_quota', 'provider_connection',
+                        ], true)) {
+                            yield ['type' => 'error', 'status' => $status, 'code' => $code];
+
+                            return;
+                        }
                         abort(in_array($status, [403, 422, 504], true) ? $status : 502);
                     default:
                         abort(502);
                 }
             }
-            abort(502);
+            abort(502, 'upstream_final_missing');
+        } catch (TimeoutException) {
+            abort(504, 'upstream_read_timeout');
         } finally {
             $body->close();
         }
@@ -298,6 +324,7 @@ class AiService
         $validator = Validator::make($payload, [
             'answer' => ['required', 'string', 'max:16000'],
             'model' => ['required', 'string', 'max:100'],
+            'configured_model' => ['sometimes', 'string', 'max:100'],
             'sources' => ['present', 'array', 'list', 'max:20'],
             'sources.*' => ['required', 'array'],
             'sources.*.id' => ['required', 'integer', 'min:1', 'max:20', 'distinct'],
@@ -325,6 +352,7 @@ class AiService
         return [
             'answer' => $payload['answer'],
             'model' => $payload['model'],
+            ...isset($payload['configured_model']) ? ['configured_model' => $payload['configured_model']] : [],
             'sources' => $sources,
             'usage' => (object) array_intersect_key($payload['usage'] ?? [], array_flip(['prompt_tokens', 'completion_tokens', 'total_tokens'])),
             ...isset($payload['routing']) ? ['routing' => $payload['routing']] : [],

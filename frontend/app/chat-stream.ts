@@ -8,9 +8,10 @@ const providerErrors = {
   provider_model_unavailable: 'The selected provider model is unavailable. Choose another model to retry.',
   provider_quota: 'The selected provider reached its quota. Wait or choose another model to retry.',
   provider_connection: 'The selected provider could not be reached. Try again.',
+  document_index_missing: 'A selected document needs reindexing. Open Documents and retry indexing, or ask a workspace manager.',
 } as const;
 
-function streamError(status: number, code?: unknown, retryAfter?: string | null) {
+function streamError(status: number, code?: unknown, retryAfter?: string | null, requestId?: string | null) {
   const locale = interfaceLocale(document.documentElement.lang);
   const message = status === 401 ? 'Your session ended. Sign in to continue.'
     : status === 403 ? 'This workspace has not enabled provider processing.'
@@ -24,7 +25,10 @@ function streamError(status: number, code?: unknown, retryAfter?: string | null)
   const seconds = retryAfter && /^\d{1,7}$/.test(retryAfter) ? Number(retryAfter) : 0;
   const guidance = status === 429 && seconds > 0
     ? ' ' + translateFeature(locale, 'Try again in {seconds} seconds.').replace('{seconds}', new Intl.NumberFormat(locale).format(seconds)) : '';
-  return Object.assign(new Error(translateFeature(locale, known ? providerErrors[known] : message) + guidance), { status, code: known });
+  const reference = requestId && /^[a-f\d-]{36}$/i.test(requestId) && status >= 500
+    ? ' ' + translateFeature(locale, 'Request ID: {id}').replace('{id}', requestId) : '';
+  return Object.assign(new Error(translateFeature(locale, known ? providerErrors[known] : message) + guidance + reference),
+    { status, code: known, requestId: requestId && /^[a-f\d-]{36}$/i.test(requestId) ? requestId : undefined });
 }
 
 export async function requestChatStream<T>(token: string, workspace: string, turn: object, signal: AbortSignal, update: (event: Update) => void): Promise<T> {
@@ -44,36 +48,51 @@ export async function requestChatStream<T>(token: string, workspace: string, tur
     signal.throwIfAborted();
     throw streamError(502);
   });
-  if (!response.ok) throw streamError(response.status, undefined, response.headers.get('Retry-After'));
-  if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) throw streamError(502);
+  const requestId = response.headers.get('X-Request-Id');
+  const interrupted = () => streamError(502, undefined, undefined, requestId);
+  if (!response.ok) throw streamError(response.status, undefined, response.headers.get('Retry-After'), requestId);
+  if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) throw interrupted();
 
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
+  let completed = false;
   try {
     while (!signal.aborted) {
       const { done, value } = await reader.read().catch(() => {
         signal.throwIfAborted();
-        throw streamError(502);
+        throw interrupted();
       });
+      signal.throwIfAborted();
       if (done) break;
       pending += value;
       let boundary = pending.indexOf('\n');
       while (boundary >= 0) {
         let event;
         try { event = JSON.parse(pending.slice(0, boundary)); }
-        catch { throw streamError(502); }
+        catch { throw interrupted(); }
         pending = pending.slice(boundary + 1);
-        if (event.type === 'error') throw streamError(event.status, event.code);
-        if (event.type === 'final') return event.answer as T;
-        if (event.type === 'claim' || event.type === 'status') update(event);
+        if (!event || typeof event !== 'object' || Array.isArray(event)) throw interrupted();
+        if (event.type === 'error') {
+          throw streamError(Number.isInteger(event.status) && event.status >= 400 && event.status < 600 ? event.status : 502,
+            event.code, undefined, requestId);
+        }
+        if (event.type === 'final') {
+          if (!event.answer || typeof event.answer.answer !== 'string' || !Number.isSafeInteger(event.answer.conversation_id)
+            || !Number.isSafeInteger(event.answer.assistant_message_id)) throw interrupted();
+          completed = true;
+          return event.answer as T;
+        }
+        if (event.type === 'claim' && typeof event.text === 'string') update(event);
+        else if (event.type === 'status' && ['retrieving', 'generating', 'verifying'].includes(event.stage)) update(event);
+        else if (event.type !== 'heartbeat') throw interrupted();
         boundary = pending.indexOf('\n');
       }
-      if (pending.length > 131072) throw streamError(502);
+      if (pending.length > 131072) throw interrupted();
     }
     signal.throwIfAborted();
-    throw streamError(502);
+    throw interrupted();
   } finally {
-    await reader.cancel().catch(() => {});
+    if (!completed) await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

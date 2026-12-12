@@ -22,6 +22,7 @@ const verifyComposer = process.argv.includes('--composer');
 const verifyModels = process.argv.includes('--models');
 const probeOldModelCatalog = process.argv.includes('--model-catalog-baseline');
 const verifyInteractions = process.argv.includes('--interactions');
+const verifyStreamFaults = process.argv.includes('--stream-faults');
 const comparisonWorkbook = verifyWorkbook
   ? (await readFile(new URL('../samples/spreadsheet-acceptance.xlsx', import.meta.url))).toString('base64') : '';
 assert(chromePath && origin, 'Provide the Chrome executable and local disposable frontend URL.');
@@ -858,6 +859,56 @@ try {
     console.log(JSON.stringify({ homeComposer: true, filePicker: true, multiFileDrop: true, automaticSourceSelection: true,
       failedFileRetry: true, removingAttachmentKeptDocument: true, keyboardSubmit: true, stopAndRetry: true, inlineCitationPreview: true,
       documentComparison: true, businessReportDraft: true, rtlDarkMobile: true }));
+  }
+  if (verifyStreamFaults) {
+    await evaluate(`(() => {
+      const fetchReal = window.fetch.bind(window);
+      window.wireTurns = [];
+      window.wireAborts = 0;
+      window.fetch = (url, options) => {
+        if (url !== '/api/chat/stream') return fetchReal(url, options);
+        const turn = JSON.parse(options.body);
+        const attempt = window.wireTurns.push(turn);
+        const encoder = new TextEncoder();
+        const write = (controller, text) => controller.enqueue(encoder.encode(text));
+        return Promise.resolve(new Response(new ReadableStream({
+          async start(controller) {
+            options.signal.addEventListener('abort', () => window.wireAborts++, { once: true });
+            write(controller, '{"type":"status","stage":"generating"}\\n{"type":"heart');
+            await new Promise(resolve => setTimeout(resolve, 100));
+            write(controller, 'beat"}\\n{"type":"claim","text":"Provisional offline claim"}\\n');
+            await new Promise(resolve => setTimeout(resolve, 150));
+            if (attempt === 2) write(controller, 'null\\n');
+            if (attempt === 3) write(controller, JSON.stringify({ type: 'final', answer: {
+              conversation_id: 801, assistant_message_id: 802, answer: 'Verified offline result', model: 'local-excerpts', sources: [] } }) + '\\n');
+            controller.close();
+          },
+        }), { headers: { 'Content-Type': 'application/x-ndjson',
+                        'X-Request-Id': 'd59d6f16-12a8-4567-8bfd-fa4b721a3d9d' } }));
+      };
+      [...document.querySelectorAll('.workspaceNav button')].find(button => button.textContent === 'Home').click();
+    })()`);
+    await waitFor(`Boolean(document.querySelector('#question'))`, 'Composer was not available');
+    await evaluate(`document.querySelector('#question').focus()`);
+    await send('Input.insertText', { text: 'Test offline stream recovery' });
+    const submit = `document.querySelector('.knowledgeComposer .sendQuestion')`;
+    for (const attempt of [1, 2, 3]) {
+      await waitFor(`!(${submit})?.disabled`, 'The interrupted turn was not retryable');
+      await evaluate(submit + '.click()');
+      await waitFor(`document.querySelector('.provisionalAnswer')?.textContent.includes('Provisional offline claim')`,
+        'A provisional update did not survive the Home-to-chat transition or incremental network reads');
+      if (attempt < 3) {
+        await waitFor(`document.querySelector('[role="alert"]')?.textContent.includes('d59d6f16-12a8-4567-8bfd-fa4b721a3d9d') &&
+          !document.querySelector('.provisionalAnswer')`, 'An invalid or incomplete response did not produce a clear error');
+        assert.equal(await evaluate(`document.querySelectorAll('.thread .message').length`), 0);
+      }
+    }
+    await waitFor(`document.querySelector('.thread .answerContent')?.textContent === 'Verified offline result'`, 'Retry final message did not render');
+    assert.equal(await evaluate(`new Set(window.wireTurns.map(turn => turn.client_turn_id)).size`), 1);
+    assert.equal(await evaluate(`window.wireAborts`), 0);
+    assert.equal(await evaluate(`document.querySelectorAll('.thread .message').length`), 2);
+    console.log(JSON.stringify({ partialNetworkFrames: true, rerenderDuringStreaming: true, missingFinalRejected: true,
+      malformedEventRejected: true, sameTurnRetried: true, browserAborts: 0 }));
   }
   if (verifyAuth) {
     if (verifyChat && await evaluate(`Boolean(document.querySelector('dialog[open]'))`)) {

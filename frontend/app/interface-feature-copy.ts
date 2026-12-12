@@ -1,5 +1,8 @@
 // English source keys supply the English fallback and require a nonempty Arabic translation.
 export const featureCopy = {
+  "A selected document needs reindexing. Open Documents and retry indexing, or ask a workspace manager.": "يحتاج أحد المستندات المحددة إلى إعادة الفهرسة. افتح المستندات وأعد محاولة الفهرسة، أو اطلب ذلك من مدير مساحة العمل.",
+  "The document index is missing. Retry indexing.": "فهرس المستند غير متاح. أعد محاولة الفهرسة.",
+  "Request ID: {id}": "معرّف الطلب: {id}",
   "No models could be loaded. Retry loading models or choose Default.": "تعذّر تحميل النماذج. أعد محاولة التحميل أو اختر النموذج الافتراضي.",
   "Retry loading models": "إعادة محاولة تحميل النماذج",
   "Quick navigation": "التنقل السريع",

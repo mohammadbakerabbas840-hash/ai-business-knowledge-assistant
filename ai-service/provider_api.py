@@ -24,6 +24,24 @@ FIRST_DELTA_TIMEOUT = 50
 PROVIDER_CLOSE_TIMEOUT = 2
 
 
+class ProviderError(HTTPException):
+    def __init__(self, code: str, status: int = 502):
+        super().__init__(status, "AI provider request failed")
+        self.code = code
+
+
+def resolved_model(settings: ProviderSettings, requested: str, reported: object) -> str:
+    if not isinstance(reported, str):
+        return requested
+    if requested.startswith(GEMINI_PREFIX):
+        reported = GEMINI_PREFIX + reported.removeprefix("models/").removeprefix(GEMINI_PREFIX)
+        valid = re.fullmatch(r"gemini/gemini-[a-z0-9][a-z0-9.-]{0,84}", reported)
+    else:
+        valid = (not reported.startswith((GEMINI_PREFIX, "local-"))
+                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,99}", reported))
+    return reported if valid and not settings.contains_key(reported) else requested
+
+
 def upstream_request_id(headers: httpx.Headers) -> str:
     identifier = headers.get("x-request-id", "")
     return identifier if re.fullmatch(r"(?:req_[a-fA-F0-9]{16,64}|[a-fA-F0-9-]{32,36})", identifier) else "unavailable"
@@ -111,7 +129,7 @@ def _gemini(settings: ProviderSettings, payload: dict) -> dict:
         usage = _gemini_usage(metadata)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         raise HTTPException(502, "AI provider returned an invalid response") from None
-    return {"choices": [{"message": {"content": text}}], "usage": usage}
+    return {"choices": [{"message": {"content": text}}], "usage": usage, "model": result.get("modelVersion")}
 
 
 def _gemini_usage(metadata: dict) -> dict:
@@ -154,17 +172,20 @@ async def stream_provider(settings: ProviderSettings, payload: dict):
 
     finish = None
     usage = {}
+    reported_model = None
     terminal = False
     size = 0
     phase = "response_headers"
     started = time.monotonic()
     failure = ""
+    upstream_status = None
     active = transport.get()
     client = active[1] if active is not None else httpx.AsyncClient(timeout=httpx.Timeout(45, connect=5, pool=2, write=10), trust_env=False)
     try:
         async with asyncio.timeout(110):
             async with asyncio.timeout(FIRST_DELTA_TIMEOUT) as first_delta:
                 async with _provider_response(client, url, headers, body) as response:
+                    upstream_status = response.status_code
                     response.raise_for_status()
                     if not response.headers.get("content-type", "").startswith("text/event-stream"):
                         raise ValueError
@@ -189,6 +210,9 @@ async def stream_provider(settings: ProviderSettings, payload: dict):
                         item = json.loads(data)
                         if not isinstance(item, dict) or "error" in item:
                             raise ValueError
+                        version = item.get("modelVersion" if gemini else "model")
+                        if isinstance(version, str):
+                            reported_model = version
                         choices = item.get("candidates" if gemini else "choices") or []
                         choice = choices[0] if choices else {}
                         if gemini:
@@ -215,20 +239,28 @@ async def stream_provider(settings: ProviderSettings, payload: dict):
     except (TimeoutError, httpx.TimeoutException) as error:
         failure = type(error).__name__
         raise HTTPException(504, "AI provider stream timed out") from None
+    except httpx.HTTPStatusError as error:
+        failure = type(error).__name__
+        code = {401: "provider_credentials", 403: "provider_credentials", 404: "provider_model_unavailable",
+                429: "provider_quota"}.get(error.response.status_code, "provider_connection")
+        raise ProviderError(code) from None
+    except httpx.RequestError as error:
+        failure = type(error).__name__
+        raise ProviderError("provider_connection") from None
     except (httpx.HTTPError, AttributeError, TypeError, ValueError) as error:
         failure = type(error).__name__
         raise HTTPException(502, "AI provider stream was interrupted") from None
-    except (GeneratorExit, asyncio.CancelledError):
-        failure = "cancelled"
+    except (GeneratorExit, asyncio.CancelledError) as error:
+        failure = type(error).__name__
         raise
     finally:
         if active is None:
             with anyio.move_on_after(PROVIDER_CLOSE_TIMEOUT, shield=True):
                 await client.aclose()
-        logger.info("rag.provider_stream request_id=%s provider=%s phase=%s elapsed_ms=%d failure=%s usage_seen=%s",
-                    correlation.get(), "gemini" if gemini else "openai", phase,
+        logger.info("rag.provider_stream request_id=%s provider=%s model=%s status=%s phase=%s elapsed_ms=%d failure=%s usage_seen=%s",
+                    correlation.get(), "gemini" if gemini else "openai", payload["model"], upstream_status, phase,
                     (time.monotonic() - started) * 1000, failure or "none", bool(usage))
-    yield "", usage
+    yield "", {**usage, "_reported_model": reported_model} if reported_model else usage
 
 
 def call_provider(settings: ProviderSettings, path: str, payload: dict) -> dict:

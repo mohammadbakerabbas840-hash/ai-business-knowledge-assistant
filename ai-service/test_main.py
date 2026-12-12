@@ -138,6 +138,44 @@ def test_stream_exposes_checked_claim_before_provider_finishes_and_closes_on_can
     assert closed
 
 
+def test_rejected_provisional_claim_does_not_close_provider_before_terminal_usage(client, monkeypatch):
+    terminal = False
+    source = {"id": 1, "document_id": "1", "location": "document", "excerpt": "Annual leave is 20 days."}
+
+    async def deltas(*_args):
+        nonlocal terminal
+        yield '{"claims":[{"text":"Unverified claim","evidence":[{"source_id":2,"quote":"Annual leave is 20 days."}]}', None
+        yield ']}', None
+        terminal = True
+        yield "", {"total_tokens": 11}
+
+    def finalize(text, usage):
+        assert usage["total_tokens"] == 11
+        main.checked_claims(json.loads(text), [source])
+        pytest.fail("The final verifier must reject invalid evidence.")
+
+    async def read():
+        events = main.generation_events(main.provider_settings(), {}, [source], finalize)
+        return [json.loads(event) async for event in events]
+
+    monkeypatch.setattr(main, "stream_provider", deltas)
+    assert asyncio.run(read()) == [
+        {"type": "status", "stage": "generating"},
+        {"type": "status", "stage": "verifying"},
+        {"type": "error", "status": 502},
+    ]
+    assert terminal
+
+
+def test_stream_distinguishes_missing_document_index_from_invalid_model(client):
+    response = client.post("/chat/stream", json={"owner_id": "1", "document_ids": ["17"],
+                                               "question": "What is our annual leave policy?"})
+    assert response.status_code == 200
+    assert json.loads(response.text.splitlines()[-1]) == {
+        "type": "error", "status": 409, "code": "document_index_missing", "document_ids": ["17"],
+    }
+
+
 @pytest.mark.parametrize("cancel_scope", [False, True])
 def test_heartbeat_keeps_pending_stream_observable_and_closes_provider_on_disconnect(cancel_scope):
     async def scenario():

@@ -234,7 +234,7 @@ export default function Workspace() {
 
   function switchWorkspace(id: string) {
     setReviewLink(null);
-    activeChat.current?.abort();
+    activeChat.current?.abort('workspace_changed');
     retryTurn.current = null;
     activeOrganization.current = id;
     setOrganization(id);
@@ -731,8 +731,12 @@ export default function Workspace() {
       } catch (reason) {
         if (!controller.signal.aborted) {
           const modelUnavailable = reason instanceof Error && 'code' in reason && reason.code === 'provider_model_unavailable';
+          const indexMissing = reason instanceof Error && 'code' in reason && reason.code === 'document_index_missing';
+          if (indexMissing) void allPages<Document>('/documents', token, organization).then(items => {
+            if (activeToken.current === token && activeOrganization.current === organization) setDocuments(items);
+          }).catch(() => {});
           if (modelUnavailable && selectedModel) setUnavailableModel(selectedModel);
-          if (reason instanceof Error && 'status' in reason && (modelUnavailable || [403, 409, 422].includes(Number(reason.status)))) {
+          if (!indexMissing && reason instanceof Error && 'status' in reason && (modelUnavailable || [403, 409, 422].includes(Number(reason.status)))) {
             setModelCatalogRevision(value => value + 1);
             if (organization) void api<Organization[]>('/organizations', token).then(items => {
               if (activeToken.current === token && activeOrganization.current === organization) setOrganizations(items);
@@ -740,7 +744,9 @@ export default function Workspace() {
           }
           throw reason;
         }
-        setNotice(t("Generation stopped. You can send the question again."));
+        const origin = controller.signal.reason === 'user_stop' ? 'user_stop' : 'workspace_changed';
+        console.info('knowledge.chat_client_cancelled', { origin });
+        if (origin === 'user_stop') setNotice(t("Generation stopped. You can send the question again."));
       } finally {
         activeChat.current = null;
         setPendingQuestion('');
@@ -816,7 +822,7 @@ export default function Workspace() {
     models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel,
       onRetry: catalogUnavailable ? () => { setModels(null); setModelCatalogRevision(revision => revision + 1); } : undefined }}
     onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={() => setShowChatLibrary(true)}
-    onStop={() => activeChat.current?.abort()} />;
+    onStop={() => activeChat.current?.abort('user_stop')} />;
   const startPrompt = (prompt: FeatureCopyKey) => {
     setQuestion(t(prompt));
     if (view !== 'chat') navigate('chat');

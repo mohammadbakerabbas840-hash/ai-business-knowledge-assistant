@@ -885,6 +885,59 @@ class KnowledgeApiTest extends TestCase
         }
     }
 
+    public function test_stream_switches_models_in_one_conversation_and_summarizes_each_provider(): void
+    {
+        $this->withToken(User::factory()->create()->createToken('model switching fixture')->plainTextToken);
+        config(['ai.generation_rates' => [
+            'openai-fixture' => ['input' => 1_000_000, 'output' => 2_000_000],
+            'gemini/gemini-fixture' => ['input' => 3_000_000, 'output' => 4_000_000],
+        ]]);
+        Http::fake(['*/chat/stream' => function ($request) {
+            $model = $request['model'];
+            $event = ['type' => 'final', 'answer' => 'Fixture answer.', 'model' => $model.'-reported', 'configured_model' => $model, 'sources' => [],
+                'usage' => ['prompt_tokens' => 5, 'completion_tokens' => 4, 'total_tokens' => 9]];
+
+            return Http::response(json_encode($event)."\n", 200, ['Content-Type' => 'application/x-ndjson']);
+        }]);
+
+        $conversation = null;
+        foreach (['openai-fixture', 'gemini/gemini-fixture'] as $model) {
+            $stream = $this->postJson('/api/chat/stream', [
+                'question' => 'Fixture question', 'model' => $model, 'document_ids' => [],
+                'conversation_id' => $conversation, 'client_turn_id' => (string) Str::uuid(),
+            ])->assertOk()->streamedContent();
+            $answer = json_decode(last(explode("\n", trim($stream))), true, flags: JSON_THROW_ON_ERROR)['answer'];
+            $this->assertSame($model.'-reported', $answer['model']);
+            $this->assertArrayNotHasKey('configured_model', $answer);
+            $this->assertSame($conversation ?? $answer['conversation_id'], $answer['conversation_id']);
+            $conversation = $answer['conversation_id'];
+        }
+
+        $this->assertDatabaseCount('conversations', 1);
+        $this->assertDatabaseCount('messages', 4);
+        $this->getJson('/api/analytics')->assertOk()->assertJsonPath('providers', [
+            ['provider' => 'gemini', 'requests' => 1, 'generation_tokens' => 9, 'estimated_generation_cost_microusd' => 31, 'cost_observations' => 1],
+            ['provider' => 'openai', 'requests' => 1, 'generation_tokens' => 9, 'estimated_generation_cost_microusd' => 13, 'cost_observations' => 1],
+        ]);
+    }
+
+    public function test_stream_only_forwards_allowlisted_provider_errors(): void
+    {
+        $this->withToken(User::factory()->create()->createToken('provider error fixture')->plainTextToken);
+        Http::fake(['*/chat/stream' => Http::sequence()
+            ->push("{\"type\":\"error\",\"status\":502,\"code\":\"provider_quota\",\"detail\":\"private upstream text\"}\n", 200, ['Content-Type' => 'application/x-ndjson'])
+            ->push("{\"type\":\"error\",\"status\":502,\"code\":\"private upstream text\"}\n", 200, ['Content-Type' => 'application/x-ndjson'])]);
+        foreach ([true, false] as $safe) {
+            $stream = $this->postJson('/api/chat/stream', [
+                'question' => 'Fixture question', 'document_ids' => [], 'client_turn_id' => (string) Str::uuid(),
+            ])->assertOk()->streamedContent();
+            $this->assertSame($safe, str_contains($stream, 'provider_quota'));
+            $this->assertStringNotContainsString('private upstream text', $stream);
+        }
+        $this->assertDatabaseCount('messages', 0);
+        Http::assertSentCount(2);
+    }
+
     public function test_interrupted_stream_never_saves_provisional_messages(): void
     {
         $this->withToken(User::factory()->create()->createToken('stream test')->plainTextToken);
@@ -912,6 +965,52 @@ class KnowledgeApiTest extends TestCase
         $this->assertDatabaseCount('messages', 0);
     }
 
+    public function test_stream_rejects_a_final_frame_without_a_newline_and_can_retry_the_same_turn(): void
+    {
+        $this->withToken(User::factory()->create()->createToken('stream test')->plainTextToken);
+        $final = json_encode(['type' => 'final', 'answer' => 'Fixture answer.', 'model' => 'local-excerpts', 'sources' => []]);
+        $headers = ['Content-Type' => 'application/x-ndjson'];
+        Http::fake(['*/chat/stream' => Http::sequence()->push($final, 200, $headers)->push($final."\n", 200, $headers)]);
+        $body = ['question' => 'Fixture question', 'document_ids' => [], 'client_turn_id' => (string) Str::uuid()];
+
+        $first = $this->postJson('/api/chat/stream', $body)->assertOk()->streamedContent();
+        $this->assertStringContainsString('"status":502', $first);
+        $this->assertDatabaseCount('messages', 0);
+        $retry = $this->postJson('/api/chat/stream', $body)->assertOk()->streamedContent();
+        $this->assertStringContainsString('"type":"final"', $retry);
+        $this->assertDatabaseCount('messages', 2);
+    }
+
+    public function test_stream_marks_only_a_selected_missing_index_failed_and_preserves_saved_upload(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('stream test')->plainTextToken);
+        Storage::fake('local');
+        $missing = Document::create(['user_id' => $user->id, 'name' => 'missing.txt', 'path' => 'missing.txt',
+            'status' => 'ready', 'chunks' => 1]);
+        $present = Document::create(['user_id' => $user->id, 'name' => 'present.txt', 'path' => 'present.txt',
+            'status' => 'ready', 'chunks' => 1]);
+        Storage::disk('local')->put('missing.txt', 'Synthetic private document');
+        $headers = ['Content-Type' => 'application/x-ndjson'];
+        $event = ['type' => 'error', 'status' => 409, 'code' => 'document_index_missing'];
+        Http::fake(['*/chat/stream' => Http::sequence()
+            ->push(json_encode($event + ['document_ids' => [(string) $present->id]])."\n", 200, $headers)
+            ->push(json_encode($event + ['document_ids' => [(string) $missing->id]])."\n", 200, $headers)]);
+        $body = ['question' => 'Fixture question', 'document_ids' => [$missing->id], 'client_turn_id' => (string) Str::uuid()];
+
+        $invalid = $this->postJson('/api/chat/stream', $body)->assertOk()->streamedContent();
+        $this->assertStringContainsString('"status":502', $invalid);
+        $this->assertSame('ready', $present->fresh()->status);
+        $error = $this->postJson('/api/chat/stream', $body)->assertOk()->streamedContent();
+        $this->assertStringContainsString('"code":"document_index_missing"', $error);
+        $this->assertStringNotContainsString('"document_ids"', $error);
+        $this->assertSame('failed', $missing->fresh()->status);
+        Storage::disk('local')->assertExists('missing.txt');
+        $this->assertDatabaseCount('messages', 0);
+        Queue::fake();
+        $this->postJson('/api/documents/'.$missing->id.'/retry')->assertAccepted()->assertJsonPath('status', 'pending');
+    }
+
     public function test_revoked_token_stops_provisional_content_before_it_is_sent(): void
     {
         $user = User::factory()->create();
@@ -928,6 +1027,29 @@ class KnowledgeApiTest extends TestCase
         $stream = $this->postJson('/api/chat/stream', $body)->assertOk()->streamedContent();
         $this->assertStringNotContainsString('Private provisional answer', $stream);
         $this->assertStringContainsString('"status":401', $stream);
+        $this->assertDatabaseCount('messages', 0);
+    }
+
+    public function test_document_reindex_during_generation_blocks_stale_provisional_content(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('stream test')->plainTextToken);
+        $document = Document::create(['user_id' => $user->id, 'name' => 'policy.txt', 'path' => 'policy.txt',
+            'status' => 'ready', 'chunks' => 1]);
+        Http::fake(['*/chat/stream' => function () use ($document) {
+            $document->update(['status' => 'pending', 'index_generation' => $document->index_generation + 1]);
+
+            return Http::response("{\"type\":\"claim\",\"text\":\"Obsolete provisional answer\"}\n", 200, [
+                'Content-Type' => 'application/x-ndjson',
+            ]);
+        }]);
+
+        $stream = $this->postJson('/api/chat/stream', [
+            'question' => 'Fixture question', 'document_ids' => [$document->id], 'client_turn_id' => (string) Str::uuid(),
+        ])->assertOk()->streamedContent();
+
+        $this->assertStringNotContainsString('Obsolete provisional answer', $stream);
+        $this->assertStringContainsString('"status":409', $stream);
         $this->assertDatabaseCount('messages', 0);
     }
 

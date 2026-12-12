@@ -153,6 +153,7 @@ class ChatController extends Controller
         $policy = fn () => $workspace->organizationId === null ? null
             : Organization::query()->find($workspace->organizationId, ['allows_provider_processing', 'provider_model'])?->getAttributes();
         $initialPolicy = $policy();
+        $requestId = $request->attributes->get('request_id');
         $authorize = function () use ($workspace, $data, $conversation, $credential, $policy, $initialPolicy, $generations): void {
             if ($credential instanceof PersonalAccessToken) {
                 $current = $credential->fresh();
@@ -167,7 +168,7 @@ class ChatController extends Controller
             abort_unless($current === $generations && $initialPolicy === $policy(), 409);
         };
 
-        return response()->stream(function () use ($workspace, $data, $conversation, $history, $key, $ai, $usage, $authorize, $generations) {
+        return response()->stream(function () use ($workspace, $data, $conversation, $history, $key, $ai, $usage, $authorize, $generations, $requestId) {
             $emit = static function (array $event): void {
                 echo json_encode($event, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)."\n";
                 if (! app()->runningUnitTests()) {
@@ -183,6 +184,11 @@ class ChatController extends Controller
             $lock = Cache::lock('chat-turn:'.$key, 190);
             $ownsLock = false;
             $previousAbort = ignore_user_abort(true);
+            $outcome = 'started';
+            $phase = 'initial_authorization';
+            $status = 200;
+            $exception = null;
+            $reason = null;
             try {
                 $authorize();
                 abort_unless($ownsLock = $lock->get(), 409);
@@ -194,6 +200,7 @@ class ChatController extends Controller
                         'conversation_id' => $thread->id, 'assistant_message_id' => $saved->id,
                         'answer' => $saved->content, 'sources' => $saved->sources, 'model' => $saved->model,
                     ]]);
+                    $outcome = connection_aborted() ? 'client_disconnect' : 'replayed';
 
                     return;
                 }
@@ -201,31 +208,70 @@ class ChatController extends Controller
                 $reserved = true;
                 $emit(['type' => 'status', 'stage' => 'retrieving']);
                 if (connection_aborted()) {
+                    $outcome = 'client_disconnect';
+
                     return;
                 }
+                $phase = 'reading_upstream';
                 foreach ($ai->streamChat($workspace->indexOwner(), $data['document_ids'], $data['question'], $data['model'] ?? null, $history) as $event) {
                     if (connection_aborted()) {
+                        $outcome = 'client_disconnect';
+
                         return;
                     }
                     if ($event['type'] !== 'heartbeat') {
+                        $phase = 'reauthorization';
                         $authorize();
                     }
+                    if ($event['type'] === 'error') {
+                        $outcome = $event['code'] ?? 'upstream_error';
+                        $status = $event['status'];
+                        if ($outcome === 'document_index_missing') {
+                            $phase = 'recording_missing_index';
+                            DB::transaction(function () use ($workspace, $event, $generations) {
+                                $workspace->authorize(lock: true);
+                                foreach ($event['document_ids'] as $id) {
+                                    $workspace->documents()->whereKey($id)->retrievable()
+                                        ->where('index_generation', $generations[$id])
+                                        ->update(['status' => 'failed', 'error' => 'The document index is missing. Retry indexing.']);
+                                }
+                            }, attempts: 3);
+                            unset($event['document_ids']);
+                        }
+                    }
                     if ($event['type'] === 'final') {
+                        $phase = 'persisting_final';
                         $answer = $event['answer'];
                         $answer['latency_ms'] = $this->elapsed($start);
                         $usage->record($workspace, $answer['latency_ms'], $answer);
                         $reserved = false;
                         $event['answer'] = $this->saveTurn($workspace, $data, $conversation, $answer, $generations, $key);
+                        $outcome = 'final_persisted';
                     }
+                    $phase = 'writing_downstream';
                     $emit($event);
                     if (connection_aborted()) {
+                        $outcome = $outcome === 'final_persisted' ? 'client_disconnect_after_save' : 'client_disconnect';
+
                         return;
                     }
+                    $phase = 'reading_upstream';
                 }
             } catch (Throwable $error) {
                 $status = $error instanceof HttpExceptionInterface ? $error->getStatusCode() : 503;
-                $emit(['type' => 'error', 'status' => $status]);
+                $exception = $error::class;
+                $reason = in_array($error->getMessage(), ['incomplete_upstream_frame', 'upstream_final_missing', 'upstream_read_timeout'], true)
+                    ? $error->getMessage() : null;
+                $outcome = connection_aborted() ? 'client_disconnect' : 'exception';
+                if ($outcome !== 'client_disconnect') {
+                    $emit(['type' => 'error', 'status' => $status]);
+                }
             } finally {
+                Log::info('knowledge.chat_stream_end', [
+                    'request_id' => $requestId, 'outcome' => $outcome, 'phase' => $phase, 'status' => $status,
+                    'exception' => $exception, 'reason' => $reason, 'model' => $answer['model'] ?? null,
+                    'latency_ms' => $this->elapsed($start),
+                ]);
                 try {
                     if ($reserved) {
                         $usage->record($workspace, $this->elapsed($start), $answer);
@@ -246,6 +292,7 @@ class ChatController extends Controller
 
     private function saveTurn(Workspace $workspace, array $data, ?Conversation $conversation, array $answer, array $generations, ?string $key = null): array
     {
+        unset($answer['configured_model']);
         $started = hrtime(true);
         $conversation = DB::transaction(function () use ($conversation, $workspace, $data, &$answer, $key, $generations) {
             $workspace->authorize(lock: true);
