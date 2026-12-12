@@ -6,6 +6,7 @@ Feature development is frozen. This candidate consolidates the tested local appl
 
 - Search private workspace documents and ask questions with cited passages. Local mode uses extractive retrieval. Provider mode uses OpenAI embeddings and supports configured OpenAI and Gemini generation.
 - Choose Default, OpenAI, or Google Gemini in the Home or AI Assistant composer when the workspace allows it. A selection is remembered in the current browser for that account and workspace. You can switch models between messages or regenerate a question with the current selection. Replies show the model used, and usage analytics separate reported generation tokens and estimated costs by provider.
+- If the model catalog fails to load, the composer keeps Default accessible and offers a retry. A saved model that is missing from the available choices still requires an explicit selection before sending.
 - Upload and version documents, review revisions, control document access, and share conversations with authorized workspace members.
 - Work in English or Arabic with account-level language preferences, right-to-left layouts, and bilingual document support.
 - Analyze CSV and Excel data using deterministic calculations. Inspect charts, source rows and methodology, then export CSV, XLSX or PDF.

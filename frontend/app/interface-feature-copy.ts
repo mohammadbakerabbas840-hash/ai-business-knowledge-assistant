@@ -1,5 +1,7 @@
 // English source keys supply the English fallback and require a nonempty Arabic translation.
 export const featureCopy = {
+  "No models could be loaded. Retry loading models or choose Default.": "تعذّر تحميل النماذج. أعد محاولة التحميل أو اختر النموذج الافتراضي.",
+  "Retry loading models": "إعادة محاولة تحميل النماذج",
   "Quick navigation": "التنقل السريع",
   "Find an action or recent conversation": "ابحث عن إجراء أو محادثة حديثة",
   "No matching actions.": "لا توجد إجراءات مطابقة.",

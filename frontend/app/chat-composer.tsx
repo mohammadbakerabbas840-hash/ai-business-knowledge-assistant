@@ -19,7 +19,10 @@ export function FileMark({ name }: { name: string }) {
   return <span className="fileMark" data-format={format} aria-hidden="true">{icon}</span>;
 }
 
-type ComposerModels = { options: Model[]; value: string; unavailable: boolean; defaultLabel: string; status?: string; onChange: (value: string) => void };
+type ComposerModels = {
+  options: Model[]; value: string; unavailable: boolean; defaultLabel: string; status?: string;
+  onChange: (value: string) => void; onRetry?: () => void;
+};
 
 export function ChatComposer({ question, input, attachButton, busy, streaming, blocked, hint, attachments, canUpload, models, t, onChange, onSubmit, onUpload, onSources, onStop }: {
   question: string; input: RefObject<HTMLTextAreaElement | null>; busy: boolean; streaming: boolean;
@@ -91,7 +94,7 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
           <span className="visuallyHidden">{t('Model')}</span>
           <span className="navIcon" aria-hidden="true" data-icon={providerIcon} />
           <select dir="auto" value={models.value} onChange={event => models.onChange(event.currentTarget.value)}
-            disabled={busy || (!models.options.length && !models.unavailable)} aria-describedby={models.status ? 'composer-model-status' : undefined}>
+            disabled={streaming} aria-describedby={models.status ? 'composer-model-status' : undefined}>
             <option value="">{models.defaultLabel}</option>
             {models.unavailable && <option value={models.value} disabled>{models.value} · {t('Unavailable')}</option>}
             {Object.entries(providerLabels).map(([provider, name]) => {
@@ -107,7 +110,10 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
           <span>{t('Send question')}</span><span className="navIcon" aria-hidden="true" data-icon="↑" /></button>}
       </div>
     </div>
-    {models.status && <p id="composer-model-status" className="composerHint" role="status">{models.status}</p>}
+    {models.status && <div className="composerModelStatus">
+      <p id="composer-model-status" className="composerHint" role="status">{models.status}</p>
+      {models.onRetry && <button type="button" disabled={streaming} onClick={models.onRetry}>{t('Retry loading models')}</button>}
+    </div>}
     {blocked && <p className="composerHint" role="status">{hint ?? t('Wait for the selected documents to become available or remove them before sending.')}</p>}
   </form>;
 }

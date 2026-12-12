@@ -16,7 +16,7 @@ import { BusinessReports, type ReportDraft, type ReportSummary } from './busines
 import { WorkspaceSearch, type SearchKind, type SearchRequest, type SearchResults } from './workspace-search';
 import { WorkspaceNavigation, type WorkspaceView } from './workspace-navigation';
 import { ChatComposer, FileMark, SourcePicker, supportedFiles, type ChatAttachment } from './chat-composer';
-import { chatModelOptions, modelProvider, type Model } from './chat-models';
+import { chatModelOptions, modelProvider, parseChatModels, type Model } from './chat-models';
 import { AnswerContent } from './answer-content';
 import { CommandPalette, type PaletteAction } from './command-palette';
 import { interfaceCopy, interfaceFormattingLocale, interfaceLocale, type InterfaceLocale } from './interface-copy';
@@ -376,7 +376,7 @@ export default function Workspace() {
   useEffect(() => {
     if (!token) return;
     let active = true;
-    api<Model[]>('/models', token).then(options => {
+    api<unknown>('/models', token).then(parseChatModels).then(options => {
       if (active && activeToken.current === token) setModels(options);
     }).catch(reason => {
       if (!active || activeToken.current !== token) return;
@@ -782,8 +782,9 @@ export default function Workspace() {
   const pinnedModel = current?.provider_model && providerModels.length > 0 && current.allows_provider_processing
     ? selectableModels.find(option => option.id === current.provider_model) : undefined;
   const defaultModelLabel = pinnedModel ? t('Default model') + ' · ' + pinnedModel.label : t('Default model');
-  const modelStatus = models === null ? t('Loading models…') : modelChoiceBlocked ? t('The selected model is unavailable. Choose a model or select Default to continue.')
-    : !catalog.length ? t('Model list unavailable. You can still try the default.')
+  const catalogUnavailable = models !== null && catalog.length === 0;
+  const modelStatus = models === null ? t('Loading models…') : catalogUnavailable ? t('No models could be loaded. Retry loading models or choose Default.')
+    : modelChoiceBlocked ? t('The selected model is unavailable. Choose a model or select Default to continue.')
     : organization && providerModels.length && current && !current.allows_provider_processing ? t('Provider models are disabled for this workspace.')
     : current?.provider_model && providerModels.length && !pinnedModel ? t('The workspace model is unavailable.') : undefined;
   const mayManage = !organization || current?.role === 'owner' || current?.role === 'manager';
@@ -812,7 +813,8 @@ export default function Workspace() {
   const composeQuestion = <ChatComposer question={question} input={composer} attachButton={attachButton} busy={!!busy || libraryLoading}
     streaming={busy === 'chat'} blocked={chatBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.') : undefined}
     attachments={attachments} canUpload={mayManage} t={t}
-    models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel }}
+    models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel,
+      onRetry: catalogUnavailable ? () => { setModels(null); setModelCatalogRevision(revision => revision + 1); } : undefined }}
     onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={() => setShowChatLibrary(true)}
     onStop={() => activeChat.current?.abort()} />;
   const startPrompt = (prompt: FeatureCopyKey) => {

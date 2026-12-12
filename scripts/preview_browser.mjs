@@ -20,6 +20,7 @@ const verifySpreadsheet = process.argv.includes('--spreadsheet') || calculationB
 const verifyAuth = process.argv.includes('--auth');
 const verifyComposer = process.argv.includes('--composer');
 const verifyModels = process.argv.includes('--models');
+const probeOldModelCatalog = process.argv.includes('--model-catalog-baseline');
 const verifyInteractions = process.argv.includes('--interactions');
 const comparisonWorkbook = verifyWorkbook
   ? (await readFile(new URL('../samples/spreadsheet-acceptance.xlsx', import.meta.url))).toString('base64') : '';
@@ -136,6 +137,11 @@ try {
           }
           if (!ready) throw new Error('Comparison workbook indexing did not finish.');
         }
+        if (${verifyModels}) {
+          const organization = await send('/organizations', { method: 'POST', headers: { ...headers, ...json },
+            body: JSON.stringify({ name: 'Model policy fixture' }) });
+          return { organization: organization.id, document: document.id };
+        }
         if (!${verifyCollaboration || verifyReviews || verifyArabicShare}) return true;
         const member = await send('/register', { method: 'POST', headers: json, body: JSON.stringify({
           name: 'Synthetic reviewer', email: 'reviewer-${identity}@example.com',
@@ -159,14 +165,14 @@ try {
     return false;
   })()`);
   assert(fixture, 'Fixture indexing did not finish.');
-  const modelFixture = { turns: [], removeGemini: false };
+  const modelFixture = { turns: [], removeGemini: false, catalogFailure: null };
   if (verifyModels) {
-    const openai = { id: 'configured-openai-fixture', label: 'Configured OpenAI fixture' };
-    const gemini = { id: 'gemini/configured-gemini-fixture', label: 'Configured Gemini fixture' };
+    const openai = { id: 'gpt-4.1-mini', label: 'gpt-4.1-mini' };
+    const gemini = { id: 'gemini/gemini-3.1-flash-lite', label: 'Gemini · gemini-3.1-flash-lite' };
     eventHandlers.set('Fetch.requestPaused', ({ requestId, request }) => {
       const isCatalog = new URL(request.url).pathname === '/api/models';
       let fixture;
-      if (isCatalog) fixture = modelFixture.removeGemini ? [openai] : [openai, gemini];
+      if (isCatalog) fixture = modelFixture.catalogFailure?.body ?? (modelFixture.removeGemini ? [openai] : [openai, gemini]);
       else {
         const turn = JSON.parse(request.postData);
         modelFixture.turns.push(turn);
@@ -174,7 +180,7 @@ try {
           : { type: 'final', answer: { answer: 'Synthetic model result.', conversation_id: 1,
             assistant_message_id: modelFixture.turns.length, model: turn.model === gemini.id ? 'gemini/actual-fixture' : openai.id } };
       }
-      void send('Fetch.fulfillRequest', { requestId, responseCode: 200,
+      void send('Fetch.fulfillRequest', { requestId, responseCode: isCatalog ? modelFixture.catalogFailure?.status ?? 200 : 200,
         responseHeaders: [{ name: 'content-type', value: isCatalog ? 'application/json' : 'application/x-ndjson' }],
         body: Buffer.from(JSON.stringify(fixture) + '\n').toString('base64') });
     });
@@ -607,8 +613,23 @@ try {
   if (verifyModels) {
     const selector = "document.querySelector('.knowledgeComposer .composerModel select')";
     const navigate = name => evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(button => button.textContent === ${JSON.stringify(name)}).click()`);
-    const choose = model => evaluate(`(() => { const control = ${selector}; control.value = ${JSON.stringify(model)};
-      control.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    const clickControl = async expression => {
+      const point = await evaluate(`(() => {
+        const target = ${expression};
+        if (!target) throw new Error('Model control missing');
+        target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const rect = target.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      })()`);
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+    };
+    const choose = async model => {
+      await clickControl(selector);
+      await waitFor(`(${selector}).matches(':open')`, 'Pointer did not open the model dropdown');
+      await clickControl(`Array.from((${selector}).options).find(option => option.value === ${JSON.stringify(model)})`);
+      await waitFor(`(${selector}).value === ${JSON.stringify(model)} && !(${selector}).matches(':open')`, 'Pointer did not choose the requested model');
+    };
     const ask = async text => {
       await evaluate(`document.querySelector('#question').focus()`);
       await send('Input.insertText', { text });
@@ -619,21 +640,21 @@ try {
     await waitFor(`(${selector})?.options.length === 3`, 'Configured model groups were not rendered');
     assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('optgroup'), group => group.label)`), ['OpenAI', 'Google Gemini']);
     assert.equal(await evaluate(`(${selector}).selectedOptions[0].textContent`), 'Default model');
-    await choose('gemini/configured-gemini-fixture');
+    await choose('gemini/gemini-3.1-flash-lite');
     await send('Page.reload');
-    await waitFor(`(${selector})?.value === 'gemini/configured-gemini-fixture' && !(${selector})?.selectedOptions[0].disabled`, 'Saved model was not restored from this browser');
+    await waitFor(`(${selector})?.value === 'gemini/gemini-3.1-flash-lite' && !(${selector})?.selectedOptions[0].disabled`, 'Saved model was not restored from this browser');
     await navigate('AI Assistant');
-    assert.equal(await evaluate(`(${selector}).value`), 'gemini/configured-gemini-fixture');
+    assert.equal(await evaluate(`(${selector}).value`), 'gemini/gemini-3.1-flash-lite');
     await navigate('Home');
     await ask('Verify the Gemini fixture');
     await waitFor(`document.querySelector('.view-chat .responseModel')?.textContent.includes('gemini/actual-fixture')`, 'Answer attribution did not use the model returned by the stream');
-    assert.equal(modelFixture.turns[0].model, 'gemini/configured-gemini-fixture');
-    await choose('configured-openai-fixture');
+    assert.equal(modelFixture.turns[0].model, 'gemini/gemini-3.1-flash-lite');
+    await choose('gpt-4.1-mini');
     await ask('Verify the OpenAI fixture');
     await waitFor(`document.querySelectorAll('.responseModel').length === 2`, 'OpenAI fixture result was not shown');
-    assert.equal(modelFixture.turns[1].model, 'configured-openai-fixture');
+    assert.equal(modelFixture.turns[1].model, 'gpt-4.1-mini');
     assert.equal(modelFixture.turns[1].conversation_id, 1);
-    await choose('gemini/configured-gemini-fixture');
+    await choose('gemini/gemini-3.1-flash-lite');
     modelFixture.removeGemini = true;
     await ask('Verify an unavailable model');
     await waitFor(`(${selector})?.selectedOptions[0].disabled && document.getElementById('composer-model-status')?.textContent.includes('unavailable')`, 'Removed model did not require an explicit new choice');
@@ -643,12 +664,75 @@ try {
     await evaluate(`document.querySelector('.knowledgeComposer .sendQuestion').click()`);
     await waitFor(`document.querySelectorAll('.responseModel').length === 3`, 'Default retry did not complete');
     assert.equal(Object.hasOwn(modelFixture.turns[3], 'model'), false);
+    if (probeOldModelCatalog) {
+      modelFixture.catalogFailure = { status: 200, body: [] };
+      await send('Page.reload');
+      await waitFor(`document.getElementById('composer-model-status')?.textContent.includes('Model list unavailable')`, 'Legacy empty catalog did not load');
+      await clickControl(selector);
+      assert.equal(await evaluate(`(${selector}).disabled && !(${selector}).matches(':open')`), true);
+      console.log(JSON.stringify({ healthyCatalogOpened: true, legacyEmptyCatalogDisabledSelector: true }));
+    } else {
+      modelFixture.removeGemini = false;
+      modelFixture.catalogFailure = { status: 503, body: { message: 'Service unavailable' } };
+      await send('Page.reload');
+      const retry = `[...document.querySelectorAll('.composerModelStatus button')].find(button => button.textContent === 'Retry loading models')`;
+      await waitFor(`Boolean(${retry})`, 'A failed model request had no recovery action');
+      await clickControl(selector);
+      await waitFor(`(${selector}).matches(':open')`, 'Default-only selector did not open on catalog failure');
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(`!(${selector}).matches(':open')`, 'Escape did not dismiss the selector');
+      for (const body of [[], { data: [{ id: 'invalid-envelope' }] }]) {
+        modelFixture.catalogFailure = { status: 200, body };
+        await clickControl(retry);
+        await waitFor(`Boolean(${retry}) && (${selector}).options.length === 1`, 'An unusable catalog did not retain retry');
+      }
+      modelFixture.catalogFailure = null;
+      await clickControl(retry);
+      await waitFor(`(${selector})?.options.length === 3 && !(${retry})`, 'Retry did not restore the provider choices');
+
+      await clickControl(`[...document.querySelectorAll('.knowledgeComposer button')].find(button => button.textContent.trim() === 'Sources')`);
+      await waitFor(`Boolean(document.querySelector('.sourcePicker[open] input[type="checkbox"]'))`, 'Sources did not open');
+      await clickControl(`document.querySelector('.sourcePicker[open] input[type="checkbox"]')`);
+      await clickControl(`[...document.querySelectorAll('.sourcePicker button')].find(button => button.textContent === 'Done')`);
+      await waitFor(`document.querySelector('.attachmentChip')?.textContent.includes('policy.txt')`, 'The authorized attachment was not selected');
+      await choose('gemini/gemini-3.1-flash-lite');
+      await ask('Verify the attached Gemini fixture');
+      await waitFor(`document.querySelector('.responseModel')?.textContent.includes('gemini/actual-fixture')`, 'Attached question did not complete');
+      assert.deepEqual(modelFixture.turns.at(-1).document_ids, [fixture.document]);
+      assert.equal(modelFixture.turns.at(-1).model, 'gemini/gemini-3.1-flash-lite');
+
+      const workspace = id => evaluate(`(() => {
+        const select = document.querySelector('.workspaceSelect select');
+        select.value = ${JSON.stringify(id)};
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await workspace(fixture.organization);
+      await waitFor(`document.getElementById('composer-model-status')?.textContent.includes('disabled for this workspace')`, 'Organization policy was not shown');
+      assert.deepEqual(await evaluate(`Array.from((${selector}).options, option => option.value)`), ['']);
+      await workspace('');
+      await waitFor(`(${selector})?.value === 'gemini/gemini-3.1-flash-lite'`, 'Switching to the personal workspace lost its model preference');
+      await choose('');
+      console.log(JSON.stringify({ catalogHttpFailure: true, emptyCatalog: true, malformedCatalog: true, catalogRetry: true, modelWithAttachment: true, policyRestricted: true }));
+    }
     await evaluate(`(() => { document.querySelector('.profileMenu summary bdi').closest('summary').click();
       document.querySelector('.profileMenu[open] button[aria-pressed]').click();
       const language = document.querySelector('.profileMenu[open] select'); language.value = 'ar';
       language.dispatchEvent(new Event('change', { bubbles: true })); document.querySelector('.profileMenu[open]').open = false; })()`);
     await waitFor(`document.documentElement.dir === 'rtl' && (${selector})?.selectedOptions[0].textContent === 'النموذج الافتراضي'`, 'Arabic default label was missing');
+    if (!probeOldModelCatalog) {
+      await evaluate(`(${selector}).focus()`);
+      assert.equal(await evaluate(`document.activeElement === (${selector})`), true);
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ', unmodifiedText: ' ', windowsVirtualKeyCode: 32 });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+      await waitFor(`(${selector}).matches(':open')`, 'Keyboard did not open the Arabic selector');
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(`!(${selector}).matches(':open')`, 'Escape did not dismiss the Arabic selector');
+    }
     await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    if (!probeOldModelCatalog) {
+      await choose('gpt-4.1-mini');
+      await choose('');
+    }
     assert.equal(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
     console.log(JSON.stringify({ modelFixtures: true, providerGroups: true, homeToChatSelection: true, streamPayloads: true,
       actualModelAttribution: true, explicitUnavailableRecovery: true, savedPreference: true, arabicDarkMobile: true }));

@@ -1,6 +1,17 @@
 export type Model = { id: string; label: string };
 export type ModelProvider = 'openai' | 'gemini' | 'local';
 
+export function parseChatModels(payload: unknown): Model[] {
+  if (!Array.isArray(payload)) throw new Error('Invalid model catalog');
+  return payload.map((entry: unknown) => {
+    if (typeof entry !== 'object' || entry === null || !('id' in entry) || !('label' in entry)
+      || typeof entry.id !== 'string' || !entry.id.trim() || typeof entry.label !== 'string' || !entry.label.trim()) {
+      throw new Error('Invalid model catalog entry');
+    }
+    return { id: entry.id, label: entry.label };
+  });
+}
+
 export function modelProvider(id: string): ModelProvider {
   if (id === 'local-excerpts') return 'local';
   return id.startsWith('gemini/') ? 'gemini' : 'openai';
