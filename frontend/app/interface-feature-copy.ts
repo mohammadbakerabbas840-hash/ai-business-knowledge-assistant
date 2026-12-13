@@ -1,5 +1,15 @@
 // English source keys supply the English fallback and require a nonempty Arabic translation.
 export const featureCopy = {
+  "The original document is unavailable. Re-upload the same file to recover it.": "الملف الأصلي غير متاح. أعد رفع الملف نفسه لاستعادته.",
+  "Re-upload original": "إعادة رفع الملف الأصلي",
+  "Choose an identical copy of the original document.": "اختر نسخة مطابقة من المستند الأصلي.",
+  "Private document storage denied access. Contact an administrator.": "رُفض الوصول إلى مخزن المستندات الخاص. اتصل بمسؤول النظام.",
+  "Private document storage is temporarily unavailable. Try again.": "مخزن المستندات الخاص غير متاح مؤقتًا. أعد المحاولة.",
+  "The stored document failed the integrity check. Contact an administrator.": "لم يجتز المستند المخزّن فحص السلامة. اتصل بمسؤول النظام.",
+  "The document could not be parsed. Check its format and try again.": "تعذّرت قراءة المستند. تحقّق من تنسيقه وأعد المحاولة.",
+  "The embedding provider could not index this document. Try again later.": "تعذّرت فهرسة المستند لدى مزوّد التضمين. أعد المحاولة لاحقًا.",
+  "The document index is temporarily unavailable. Try again later.": "فهرس المستندات غير متاح مؤقتًا. أعد المحاولة لاحقًا.",
+  "Invalid indexing result.": "نتيجة الفهرسة غير صالحة.",
   "A selected document needs reindexing. Open Documents and retry indexing, or ask a workspace manager.": "يحتاج أحد المستندات المحددة إلى إعادة الفهرسة. افتح المستندات وأعد محاولة الفهرسة، أو اطلب ذلك من مدير مساحة العمل.",
   "The document index is missing. Retry indexing.": "فهرس المستند غير متاح. أعد محاولة الفهرسة.",
   "Request ID: {id}": "معرّف الطلب: {id}",

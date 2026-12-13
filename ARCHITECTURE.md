@@ -1,5 +1,11 @@
 # System architecture
 
+## OCI ARM64 deployment candidate
+
+The [deployment guide](DEPLOYMENT.md) describes the proposed Vercel Hobby and Oracle Always Free topology and its release gates. The OCI overlay keeps PostgreSQL on an internal storage network. nginx, PHP-FPM, the Laravel worker and FastAPI communicate on the internal application network. FastAPI has a separate egress network for model providers. The parser remains network-disabled and uses the shared Unix socket. Caddy alone publishes ingress ports and defaults to loopback. PostgreSQL, private uploads and the vector index retain separate persistent directories. The database and worker keep their existing application and authorization contracts.
+
+In the split topology the browser still calls same-origin `/api/*` through Next.js. Vercel forwards the request to Caddy on a separate HTTPS origin. The alternative `oci-frontend` profile runs the original same-origin path on the same OCI VM, with Caddy proxying to Next.js and Next.js rewriting `/api/*` to private nginx. Choose the target only after upload, streaming, cancellation and capacity qualification. No retrieval, authorization, authentication or localization changes are needed by either Compose profile.
+
 The browser uses a same-origin API. Laravel decides which documents a caller may use. FastAPI receives the authorized identifiers, retrieves passages and validates citations before Laravel makes a completed answer available to the workspace.
 
 ```mermaid
@@ -42,3 +48,6 @@ Local mode searches text and returns source-backed excerpts. Provider mode uses 
 The HTTPS path passes provisional claims and heartbeats. On the tested local chain, the private FastCGI gateway propagates client aborts to PHP and FastAPI closes the offline upstream connection. Laravel persists a verified final answer with an idempotent turn identifier. The exact behavior of live computation and billing requires provider evidence.
 
 Back up PostgreSQL, private uploads and the retrieval index together at a coordinated checkpoint. Use the [operations runbook](OPERATIONS-RUNBOOK.md) for staging, restore and production qualification.
+## Persistent storage option
+
+Laravel can keep originals in a private S3-compatible bucket. Each document records its own storage disk. FastAPI can keep scoped chunks, embeddings, leases, generations and tombstones in PostgreSQL with pgvector. Local uploads and SQLite remain available for development. [Storage architecture and cutover guide](PERSISTENT-STORAGE.md)

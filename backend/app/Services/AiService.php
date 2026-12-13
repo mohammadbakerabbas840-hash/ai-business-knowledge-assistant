@@ -11,7 +11,6 @@ use GuzzleHttp\Psr7\Utils;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -65,10 +64,7 @@ class AiService
 
     public function ingest(Document $document): array
     {
-        $stream = Storage::disk('local')->readStream($document->path);
-        if (! is_resource($stream)) {
-            throw new RuntimeException('Stored upload is unavailable.');
-        }
+        $stream = app(DocumentStorage::class)->verifiedRead($document);
         try {
             $owner = Workspace::indexNamespace($document->user_id, $document->organization_id);
 
@@ -87,8 +83,7 @@ class AiService
 
     public function analyzeSpreadsheet(Document $document, array $options): array
     {
-        $stream = Storage::disk('local')->readStream($document->path);
-        abort_unless(is_resource($stream), 409, __('The spreadsheet is unavailable.'));
+        $stream = app(DocumentStorage::class)->verifiedRead($document);
         try {
             $result = $this->client()->timeout(55)->attach('file', $stream, $document->name)
                 ->post('/spreadsheet-analysis', array_filter($options, fn ($value) => $value !== null))->throw()->json();
@@ -302,6 +297,11 @@ class AiService
                             'provider_credentials', 'provider_model_unavailable', 'provider_quota', 'provider_connection',
                         ], true)) {
                             yield ['type' => 'error', 'status' => $status, 'code' => $code];
+
+                            return;
+                        }
+                        if ($status === 503 && $code === 'index_unavailable') {
+                            yield ['type' => 'error', 'status' => 503, 'code' => $code];
 
                             return;
                         }

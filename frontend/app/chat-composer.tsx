@@ -9,7 +9,7 @@ export const supportedFiles = '.pdf,.docx,.csv,.txt,.xlsx,.pptx,.md,.markdown';
 export type ChatAttachment = {
   key: string; name: string; status: string; error?: string; progress?: number;
   bytes?: number; activity?: boolean; ready?: boolean;
-  remove: () => void; retry?: () => void;
+  remove: () => void; retry?: () => void; retryLabel?: string;
 };
 
 export function FileMark({ name }: { name: string }) {
@@ -67,7 +67,7 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
           {item.progress !== undefined && <progress max={100} value={item.progress} aria-label={t('Upload progress')} />}
           {item.error && <span className="attachmentError" dir="auto">{item.error}</span>}
         </div>
-        {item.retry && <button type="button" className="chipControl" disabled={busy} onClick={item.retry}>{t('Retry')}</button>}
+        {item.retry && <button type="button" className="chipControl" disabled={busy} onClick={item.retry}>{item.retryLabel ?? t('Retry')}</button>}
         <button type="button" className="chipControl" disabled={busy} onClick={() => { item.remove(); input.current?.focus(); }}
           aria-label={t('Remove attachment') + ' ' + item.name}>×</button>
       </li>)}

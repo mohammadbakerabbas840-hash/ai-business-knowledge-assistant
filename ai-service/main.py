@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from typing import Annotated, Literal
 
 from documents import DocumentError
+from index_database import IndexPool, IndexUnavailable, PostgresIndex, configured_postgres, index_write, request_index_pool, vector_value
 from parser_process import ParserUnavailable
 from parser_gateway import parse_upload, parser_ready
 from malware import ScannerUnavailable, scan_document, scanner_ready
@@ -38,16 +39,23 @@ from provider_api import LIMITS, ProviderError, call_provider, correlation, reso
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    provider_settings.cache_clear()
-    provider_settings()
-    with httpx.Client(limits=LIMITS, trust_env=False, follow_redirects=False) as sync_client:
-        async with httpx.AsyncClient(limits=LIMITS, timeout=httpx.Timeout(45, connect=5, pool=2, write=10),
-                                     trust_env=False, follow_redirects=False) as async_client:
-            _app.state.provider_transport = (sync_client, async_client)
-            try:
-                yield
-            finally:
-                del _app.state.provider_transport
+    index_pool = IndexPool()
+    _app.state.index_pool = index_pool
+    try:
+        provider_settings.cache_clear()
+        provider_settings()
+        with httpx.Client(limits=LIMITS, trust_env=False, follow_redirects=False) as sync_client:
+            async with httpx.AsyncClient(limits=LIMITS, timeout=httpx.Timeout(45, connect=5, pool=2, write=10),
+                                         trust_env=False, follow_redirects=False) as async_client:
+                _app.state.provider_transport = (sync_client, async_client)
+                try:
+                    yield
+                finally:
+                    del _app.state.provider_transport
+    finally:
+        del _app.state.index_pool
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(index_pool.close)
 
 
 app = FastAPI(title="Business Assistant AI", version="0.1.0", lifespan=lifespan)
@@ -66,6 +74,14 @@ async def invalid_request(_request: Request, _error: RequestValidationError) -> 
     return JSONResponse(status_code=422, content={"detail": "Invalid request payload"})
 
 
+@app.exception_handler(IndexUnavailable)
+@app.exception_handler(sqlite3.Error)
+async def unavailable_index(_request: Request, _error: Exception) -> JSONResponse:
+    logger.warning("rag.index_unavailable request_id=%s", request_id.get())
+    return JSONResponse(status_code=503, content={"detail": "Document index unavailable"},
+                        headers={"X-Index-Error": "index_unavailable"})
+
+
 @app.middleware("http")
 async def correlate(request: Request, call_next):
     try:
@@ -75,6 +91,7 @@ async def correlate(request: Request, call_next):
     reset = request_id.set(identifier)
     provider_reset = correlation.set(identifier)
     transport_reset = transport.set(getattr(request.app.state, "provider_transport", None))
+    pool_reset = request_index_pool.set(getattr(request.app.state, "index_pool", None))
     started = time.monotonic()
     try:
         response = await call_next(request)
@@ -84,6 +101,7 @@ async def correlate(request: Request, call_next):
                     identifier, route, response.status_code, (time.monotonic() - started) * 1000)
         return response
     finally:
+        request_index_pool.reset(pool_reset)
         transport.reset(transport_reset)
         correlation.reset(provider_reset)
         request_id.reset(reset)
@@ -104,6 +122,9 @@ def authorize(x_service_token: str = Header(default="")):
 
 
 def database():
+    postgres = configured_postgres()
+    if postgres is not None:
+        return postgres
     folder = Path(os.getenv("AI_DATA_DIR", "data"))
     folder.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(folder / "knowledge.sqlite")
@@ -189,14 +210,22 @@ def ready():
     try:
         db = database()
         try:
-            db.execute("PRAGMA busy_timeout=1000")
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE chunks SET model=model WHERE 0")
-            db.rollback()
+            if isinstance(db, PostgresIndex):
+                with db:
+                    db.execute("UPDATE chunks SET model=model WHERE FALSE")
+                    db.execute("SELECT generation FROM index_generations LIMIT 0")
+                    db.execute("SELECT token FROM index_leases LIMIT 0")
+                    db.execute("SELECT digest FROM indexed_documents LIMIT 0")
+                    db.execute("SELECT document FROM deleted_documents LIMIT 0")
+            else:
+                db.execute("PRAGMA busy_timeout=1000")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE chunks SET model=model WHERE 0")
+                db.rollback()
         finally:
             db.close()
         is_ready = parser_ready() and scanner_ready()
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, IndexUnavailable):
         is_ready = False
     if not is_ready:
         raise HTTPException(503, "Service unavailable")
@@ -221,7 +250,7 @@ def cached_index_valid(db: sqlite3.Connection, owner: str, document: str, expect
     if not rows or len(rows) != expected or any(row["model"] != model for row in rows):
         return False
     try:
-        vectors = [json.loads(row["vector"]) for row in rows]
+        vectors = [json.loads(row["vector"] or "[]") for row in rows]
         if local_index():
             return all(vector == [] for vector in vectors)
         width = len(vectors[0])
@@ -271,9 +300,9 @@ def ingest(owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(
     try:
         scan_document(data)
     except DocumentError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, str(exc), headers={"X-Index-Error": "document_parse_failed"}) from exc
     except ScannerUnavailable as exc:
-        raise HTTPException(503, str(exc)) from exc
+        raise HTTPException(503, str(exc), headers={"X-Index-Error": "document_parse_failed"}) from exc
     digest = hashlib.sha256(data).hexdigest()
     signature_fields = ["structure-v2", embedding_model(), provider_settings().openai_url,
                         Path(file.filename or "").suffix.lower(),
@@ -292,7 +321,7 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
     db = database()
     try:
         with db:
-            db.execute("BEGIN IMMEDIATE")
+            index_write(db, *scope)
             previous = db.execute("SELECT generation FROM index_generations WHERE owner=? AND document=?", scope).fetchone()
             claim_index_generation(db, owner_id, document_id, generation)
             if previous is not None and previous["generation"] < generation:
@@ -302,10 +331,11 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
                                   (*scope, digest, signature)).fetchone()
             if existing and cached_index_valid(db, owner_id, document_id, existing["chunks"]):
                 return {"chunks": existing["chunks"]}
-            inserted = db.execute("""INSERT INTO index_leases VALUES (?,?,?,?,unixepoch()+?)
+            epoch = "floor(extract(epoch from clock_timestamp()))::bigint" if isinstance(db, PostgresIndex) else "unixepoch()"
+            inserted = db.execute(f"""INSERT INTO index_leases VALUES (?,?,?,?,{epoch}+?)
                 ON CONFLICT(owner, document) DO UPDATE SET generation=excluded.generation,
                     token=excluded.token, expires_at=excluded.expires_at
-                WHERE index_leases.generation < excluded.generation OR index_leases.expires_at <= unixepoch()""",
+                WHERE index_leases.generation < excluded.generation OR index_leases.expires_at <= {epoch}""",
                 (*scope, generation, token, INDEX_LEASE_SECONDS))
             if inserted.rowcount != 1:
                 raise HTTPException(409, "Document indexing is in progress")
@@ -333,7 +363,8 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
     except ParserUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     if not chunks:
-        raise HTTPException(422, "No readable text was found in the document.")
+        raise HTTPException(422, "No readable text was found in the document.",
+                            headers={"X-Index-Error": "document_parse_failed"})
     vectors = [[] for _ in chunks] if local_index() else []
     stage_elapsed("document_parse", parse_started)
     if not local_index():
@@ -341,26 +372,35 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
         deadline = min(time.monotonic() + 200, started + 225)
         for start in range(0, len(chunks), 32):
             if time.monotonic() >= deadline:
-                raise HTTPException(504, "Indexing timed out; try a smaller document")
-            batch = embed([text for _, text in chunks[start:start + 32]])
+                raise HTTPException(504, "Indexing timed out; try a smaller document",
+                                    headers={"X-Index-Error": "embedding_failed"})
+            try:
+                batch = embed([text for _, text in chunks[start:start + 32]])
+            except HTTPException as error:
+                raise HTTPException(error.status_code, "Document embedding failed",
+                                    headers={"X-Index-Error": "embedding_failed"}) from None
             if vectors and len(vectors[0]) != len(batch[0]):
-                raise HTTPException(502, "Embedding dimensions changed during indexing")
+                raise HTTPException(502, "Embedding dimensions changed during indexing",
+                                    headers={"X-Index-Error": "embedding_failed"})
             vectors.extend(batch)
         stage_elapsed("document_embeddings", embedding_started)
     db = database()
     try:
         with db:
-            db.execute("BEGIN IMMEDIATE")
+            index_write(db, *scope)
             claim_index_generation(db, owner_id, document_id, generation)
-            current = db.execute("""SELECT 1 FROM index_leases WHERE owner=? AND document=? AND generation=?
-                                   AND token=? AND expires_at > unixepoch()""", (*scope, generation, token)).fetchone()
+            epoch = "floor(extract(epoch from clock_timestamp()))::bigint" if isinstance(db, PostgresIndex) else "unixepoch()"
+            current = db.execute(f"""SELECT 1 FROM index_leases WHERE owner=? AND document=? AND generation=?
+                                   AND token=? AND expires_at > {epoch}""", (*scope, generation, token)).fetchone()
             if current is None:
                 raise HTTPException(409, "Indexing ownership expired or changed")
             db.execute("DELETE FROM chunks WHERE owner=? AND document=?", (owner_id, document_id))
             db.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", [
-                (owner_id, document_id, i, source, text, json.dumps(vector), embedding_model())
+                (owner_id, document_id, i, source, text, vector_value(db, json.dumps(vector)), embedding_model())
                 for i, ((source, text), vector) in enumerate(zip(chunks, vectors, strict=True))])
-            db.execute("INSERT OR REPLACE INTO indexed_documents VALUES (?,?,?,?,?)",
+            db.execute("""INSERT INTO indexed_documents VALUES (?,?,?,?,?)
+                        ON CONFLICT(owner, document) DO UPDATE SET digest=excluded.digest,
+                        signature=excluded.signature, chunks=excluded.chunks""",
                        (owner_id, document_id, digest, signature, len(chunks)))
     finally:
         db.close()
@@ -372,7 +412,8 @@ def remove(owner_id: OwnerNamespace, document_id: Identifier):
     db = database()
     try:
         with db:
-            db.execute("INSERT OR IGNORE INTO deleted_documents VALUES (?,?)", (owner_id, document_id))
+            index_write(db, owner_id, document_id)
+            db.execute("INSERT INTO deleted_documents VALUES (?,?) ON CONFLICT DO NOTHING", (owner_id, document_id))
             db.execute("DELETE FROM chunks WHERE owner=? AND document=?", (owner_id, document_id))
             db.execute("DELETE FROM indexed_documents WHERE owner=? AND document=?", (owner_id, document_id))
             db.execute("DELETE FROM index_generations WHERE owner=? AND document=?", (owner_id, document_id))
@@ -483,10 +524,10 @@ def preview(request: PreviewRequest):
     db = database()
     try:
         with db:
-            db.execute("BEGIN")
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" if isinstance(db, PostgresIndex) else "BEGIN")
             if request.location is not None:
                 match = db.execute(f"""SELECT position FROM chunks WHERE {where} AND source=?
-                    ORDER BY CASE WHEN instr(content, ?) > 0 THEN 0 ELSE 1 END, position LIMIT 1""",
+                    ORDER BY CASE WHEN {"strpos" if isinstance(db, PostgresIndex) else "instr"}(content, ?) > 0 THEN 0 ELSE 1 END, position LIMIT 1""",
                     [*selection, request.location, request.excerpt or ""]).fetchone()
                 if match is not None:
                     offset = (match["position"] // 8) * 8
@@ -593,6 +634,10 @@ async def prepared_chat_events(request, allow_provider, required_model, preparat
         logger.info("rag.index_missing request_id=%s count=%d", request_id.get(), len(error.document_ids))
         yield chat_event("error", {"status": error.status_code, "code": "document_index_missing",
                                    "document_ids": error.document_ids})
+        return
+    except (IndexUnavailable, sqlite3.Error):
+        logger.warning("rag.index_unavailable request_id=%s", request_id.get())
+        yield chat_event("error", {"status": 503, "code": "index_unavailable"})
         return
     except HTTPException as error:
         yield chat_event("error", {"status": error.status_code, **({"code": error.code} if isinstance(error, ProviderError) else {})})

@@ -2,8 +2,10 @@
 
 use App\Http\Middleware\RecordApiRequest;
 use App\Http\Middleware\SetInterfaceLocale;
+use App\Services\DocumentStorageException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Contracts\Debug\ShouldntReport;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -41,6 +43,13 @@ return Application::configure(basePath: dirname(__DIR__))
             return false;
         });
         $exceptions->render(function (Throwable $error, Request $request) {
+            if ($request->is('api/readiness') && $error instanceof QueryException) {
+                return response()->json(['status' => 'unavailable'], 503)->header('Cache-Control', 'no-store');
+            }
+            if ($request->is('api/*') && $error instanceof DocumentStorageException) {
+                return response()->json(['message' => $error->getMessage(), 'code' => $error->reason], $error->getStatusCode())
+                    ->header('Cache-Control', 'private, no-store');
+            }
             $status = $error instanceof HttpExceptionInterface ? $error->getStatusCode() : 500;
             if ($request->is('api/*') && $status >= 500
                 && ! $error instanceof ShouldntReport

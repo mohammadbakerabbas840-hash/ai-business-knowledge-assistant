@@ -58,6 +58,7 @@ Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
     Route::post('/documents', [DocumentController::class, 'store'])->middleware('throttle:10,1,uploads:');
     Route::post('/document-comparisons', [DocumentComparisonController::class, 'store'])->middleware('throttle:10,1,comparisons:');
     Route::get('/documents/{document}', [DocumentController::class, 'show']);
+    Route::get('/documents/{document}/download', [DocumentController::class, 'download'])->middleware('throttle:20,1,downloads:');
     Route::get('/reviews', [WorkspaceReviewController::class, 'index']);
     Route::post('/reviews', [WorkspaceReviewController::class, 'store']);
     Route::get('/reviews/{review}', [WorkspaceReviewController::class, 'show']);

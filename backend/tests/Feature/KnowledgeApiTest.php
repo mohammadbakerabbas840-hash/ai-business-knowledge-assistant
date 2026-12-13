@@ -8,6 +8,10 @@ use App\Models\Conversation;
 use App\Models\Document;
 use App\Models\User;
 use App\Services\AiService;
+use Aws\Command;
+use Aws\Exception\AwsException;
+use GuzzleHttp\Psr7\Response;
+use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
@@ -17,6 +21,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
+use League\Flysystem\UnableToCheckFileExistence;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -1480,6 +1485,80 @@ class KnowledgeApiTest extends TestCase
 
         Http::assertNothingSent();
         $this->assertSame('failed', $document->fresh()->status);
+    }
+
+    public function test_private_storage_reuploads_only_identical_originals_and_keeps_document_identity(): void
+    {
+        Queue::fake();
+        Storage::fake('s3');
+        config(['filesystems.documents' => 's3']);
+        $owner = User::factory()->create();
+        Sanctum::actingAs($owner);
+        $contents = 'Synthetic document for persistent upload recovery.';
+        $upload = fn (string $text) => UploadedFile::fake()->createWithContent('policy.txt', $text);
+        $id = $this->postJson('/api/documents', ['file' => $upload($contents)])->assertAccepted()
+            ->assertJsonMissingPath('storage_disk')->json('id');
+        $document = Document::findOrFail($id);
+        $this->assertSame('s3', $document->storage_disk);
+        $document->update(['status' => 'ready', 'chunks' => 1]);
+        $this->postJson('/api/documents', ['file' => $upload($contents)])->assertOk()->assertJsonPath('id', $id);
+        $download = $this->get('/api/documents/'.$id.'/download')->assertOk()->streamedContent();
+        $this->assertSame($contents, $download);
+        Storage::disk('s3')->delete($document->path);
+        $this->postJson('/api/documents/'.$id.'/retry')->assertConflict();
+        $this->assertSame('failed', $document->fresh()->status);
+        $this->postJson('/api/documents', ['file' => $upload('Different policy.'), 'recover_id' => $id])->assertUnprocessable();
+
+        Sanctum::actingAs(User::factory()->create());
+        $this->getJson('/api/documents/'.$id.'/download')->assertNotFound();
+        $this->postJson('/api/documents', ['file' => $upload($contents), 'recover_id' => $id])->assertNotFound();
+
+        Sanctum::actingAs($owner);
+        $this->postJson('/api/documents', ['file' => $upload($contents), 'recover_id' => $id])->assertAccepted()->assertJsonPath('id', $id);
+        $this->assertDatabaseCount('documents', 1);
+        $this->assertSame('pending', $document->fresh()->status);
+        Storage::disk('s3')->assertExists($document->fresh()->path);
+    }
+
+    public function test_storage_copy_preserves_the_verified_local_original_and_updates_only_the_disk_reference(): void
+    {
+        Storage::fake('local');
+        Storage::fake('s3');
+        config(['filesystems.documents' => 's3']);
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        $content = 'Synthetic retained original';
+        $document = Document::create(['user_id' => $user->id, 'name' => 'legacy.txt', 'path' => 'documents/legacy',
+            'status' => 'ready', 'sha256' => hash('sha256', $content)]);
+        Storage::disk('local')->put($document->path, $content);
+
+        $this->artisan('documents:copy-storage')->assertSuccessful();
+        $this->assertNull($document->fresh()->storage_disk);
+        $this->assertSame($content, $this->get('/api/documents/'.$document->id.'/download')->assertOk()->streamedContent());
+        $this->artisan('documents:copy-storage', ['--apply' => true])->assertSuccessful();
+        $this->assertSame('s3', $document->fresh()->storage_disk);
+        $this->assertSame($content, Storage::disk('local')->get($document->path));
+        $this->assertSame($content, Storage::disk('s3')->get($document->path));
+    }
+
+    public function test_storage_permission_failure_is_distinct_from_a_missing_object(): void
+    {
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        $document = Document::create(['user_id' => $user->id, 'name' => 'policy.txt', 'path' => 'private-fixture',
+            'storage_disk' => 's3', 'status' => 'ready']);
+        $upstream = new AwsException('Synthetic private upstream detail', new Command('HeadObject'), [
+            'response' => new Response(403), 'code' => 'AccessDenied',
+        ]);
+        $disk = \Mockery::mock(FilesystemAdapter::class);
+        $disk->shouldReceive('fileExists')->with('private-fixture')->once()
+            ->andThrow(UnableToCheckFileExistence::forLocation('private-fixture', $upstream));
+        Storage::shouldReceive('disk')->with('s3')->once()->andReturn($disk);
+
+        $this->postJson('/api/documents/'.$document->id.'/retry')->assertStatus(503)
+            ->assertJsonPath('code', 'storage_permission')
+            ->assertDontSee('Synthetic private upstream detail');
+        $this->assertSame('ready', $document->fresh()->status);
     }
 
     public function test_organization_roles_scope_uploads_retrieval_and_history(): void

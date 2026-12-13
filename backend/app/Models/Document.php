@@ -12,7 +12,7 @@ class Document extends Model
 {
     protected $guarded = ['id'];
 
-    protected $hidden = ['path', 'sha256', 'index_generation', 'index_started_at'];
+    protected $hidden = ['path', 'sha256', 'index_generation', 'index_started_at', 'storage_disk'];
 
     protected $casts = ['restricted' => 'boolean', 'superseded_at' => 'datetime', 'expires_on' => 'date:Y-m-d',
         'tags' => 'array', 'index_generation' => 'integer', 'index_started_at' => 'datetime'];

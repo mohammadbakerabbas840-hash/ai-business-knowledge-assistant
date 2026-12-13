@@ -3,11 +3,14 @@
 use App\Models\Conversation;
 use App\Models\Document;
 use App\Services\AiService;
+use App\Services\DocumentStorage;
+use App\Services\DocumentStorageException;
 use App\Services\ReviewActivity;
 use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schedule;
@@ -100,6 +103,43 @@ Artisan::command('documents:audit-index {--after=0 : Start after this document I
 
     return $mismatches > 0 ? 1 : 0;
 })->purpose('Audit a bounded page of ready documents against the private vector index without changing either store');
+
+Artisan::command('documents:copy-storage {--after=0} {--apply : Verify the copy and update the disk reference}', function (DocumentStorage $storage): int {
+    $cursor = filter_var($this->option('after'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+    if ($cursor === false || $storage->configuredDisk() !== 's3') {
+        $this->error('Set DOCUMENT_STORAGE_DISK=s3 and provide a nonnegative starting ID.');
+
+        return 1;
+    }
+    $documents = Document::where('id', '>', $cursor)->whereIn('status', ['ready', 'failed'])
+        ->where(fn ($query) => $query->whereNull('storage_disk')->orWhere('storage_disk', 'local'))
+        ->orderBy('id')->limit(100)->get();
+    $failures = 0;
+    if ($this->option('apply')) {
+        foreach ($documents as $document) {
+            try {
+                $copied = Cache::lock('document-edit:'.$document->id, 90)->get(function () use ($document, $storage) {
+                    $storage->copy($document, 's3');
+
+                    return Document::whereKey($document->id)->where('path', $document->path)
+                        ->where('index_generation', $document->index_generation)->whereIn('status', ['ready', 'failed'])
+                        ->where(fn ($query) => $query->whereNull('storage_disk')->orWhere('storage_disk', 'local'))
+                        ->update(['storage_disk' => 's3']) === 1;
+                });
+                if ($copied) {
+                    continue;
+                }
+                $this->warn('Document ID '.$document->id.': changed or locked.');
+            } catch (DocumentStorageException $error) {
+                $this->warn('Document ID '.$document->id.': '.$error->reason.'.');
+            }
+            $failures++;
+        }
+    }
+    $this->info($documents->count().' considered, '.$failures.' failed. Last ID: '.($documents->last()?->id ?? $cursor).'.');
+
+    return $failures > 0 ? 1 : 0;
+})->purpose('Copy a bounded batch of legacy private uploads without deleting originals');
 
 Artisan::command('review-notifications:prune {--apply : Delete expired inbox entries}', function (): int {
     $cutoff = now()->subDays(ReviewActivity::NOTIFICATION_RETENTION_DAYS);

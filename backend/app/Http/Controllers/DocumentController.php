@@ -6,6 +6,8 @@ use App\Jobs\IndexDocument;
 use App\Models\Document;
 use App\Models\Organization;
 use App\Services\AiService;
+use App\Services\DocumentStorage;
+use App\Services\DocumentStorageException;
 use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Database\Eloquent\Collection;
@@ -14,15 +16,17 @@ use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
 class DocumentController extends Controller
 {
-    public function __construct(private readonly WorkspaceNotifications $notifications) {}
+    public function __construct(private readonly WorkspaceNotifications $notifications, private readonly DocumentStorage $storage) {}
 
     public function index(Request $request)
     {
@@ -45,10 +49,12 @@ class DocumentController extends Controller
             'file' => ['required', 'file', 'max:10240', 'mimes:pdf,docx,csv,txt,xlsx,pptx,md,markdown', 'extensions:pdf,docx,csv,txt,xlsx,pptx,md,markdown'],
             'restricted' => ['sometimes', 'boolean'],
             'supersedes_id' => ['sometimes', 'required', 'integer', 'min:1'],
+            'recover_id' => ['sometimes', 'required', 'integer', 'min:1', 'prohibits:supersedes_id,restricted,knowledge_base_id,folder,tags,expires_on'],
             'knowledge_base_id' => ['sometimes', 'required', 'integer', 'min:1'],
             ...$this->metadataRules(),
         ]);
-        unset($metadata['file'], $metadata['restricted'], $metadata['supersedes_id']);
+        unset($metadata['file'], $metadata['restricted'], $metadata['supersedes_id'], $metadata['recover_id']);
+        $recovery = $request->integer('recover_id') ?: null;
         $predecessor = $request->integer('supersedes_id') ?: null;
         if ($predecessor !== null) {
             abort_if($request->has('restricted'), 422, 'Revisions inherit the current version’s access policy.');
@@ -64,25 +70,30 @@ class DocumentController extends Controller
         $owner = $workspace->indexOwner();
         abort_unless($digest, 503, 'The document could not be read.');
 
-        return Cache::lock("knowledge-upload:$owner:$digest", 60)->get(function () use ($digest, $file, $name, $owner, $workspace, $restricted, $predecessor, $metadata) {
+        return Cache::lock("knowledge-upload:$owner:$digest", 60)->get(function () use ($digest, $file, $name, $owner, $workspace, $restricted, $predecessor, $metadata, $recovery) {
             $workspace->authorize(write: true);
             if (isset($metadata['knowledge_base_id'])) {
                 $workspace->knowledgeBases()->findOrFail($metadata['knowledge_base_id']);
             }
-            $existing = $workspace->documents()->where('sha256', $digest)->first();
+            $existing = $recovery !== null ? $workspace->documents()->findOrFail($recovery) : $workspace->documents()->where('sha256', $digest)->first();
             if ($existing) {
+                abort_if($recovery !== null && $existing->sha256 !== $digest, 422, 'Choose an identical copy of the original document.');
                 abort_if($predecessor !== null, 409, 'The same file already exists in this workspace.');
                 abort_if(isset($metadata['knowledge_base_id']) && $existing->knowledge_base_id !== (int) $metadata['knowledge_base_id'],
                     409, 'The same file already exists in another knowledge base.');
                 abort_if($existing->status === 'deleting', 409, 'Wait until the previous copy is deleted.');
                 abort_if($restricted && ! $existing->restricted, 409, 'An identical document is already shared. Change its access in the library.');
 
-                return response()->json($existing);
+                if ($this->storage->exists($existing)) {
+                    return response()->json($existing);
+                }
+
+                return $this->recoverUpload($workspace, $existing, $file, $owner, $digest);
             }
-            $path = $file->store('documents/'.$owner, 'local');
-            abort_unless($path, 503, 'The document could not be stored.');
+            $disk = $this->storage->configuredDisk();
+            $path = $this->storage->store($file, $owner, $disk);
             try {
-                $document = DB::transaction(function () use ($name, $workspace, $path, $digest, $restricted, $predecessor, $metadata) {
+                $document = DB::transaction(function () use ($name, $workspace, $path, $disk, $digest, $restricted, $predecessor, $metadata) {
                     $workspace->authorize(write: true, lock: true);
                     $previous = $predecessor === null ? null : $workspace->documents()->findOrFail($predecessor);
                     $series = null;
@@ -96,9 +107,7 @@ class DocumentController extends Controller
                         abort_if($family->contains(fn (Document $item) => $item->id !== $previous->id && $item->superseded_at === null),
                             409, 'A revision is already pending. Retry or delete it before uploading another.');
                         if ($previous->sha256 === null) {
-                            abort_unless(Storage::disk('local')->exists($previous->path), 409, 'The original file is unavailable.');
-                            $originalDigest = hash_file('sha256', Storage::disk('local')->path($previous->path));
-                            abort_unless($originalDigest, 503, 'The original file could not be read.');
+                            $originalDigest = $this->storage->digest($previous);
                             abort_if($originalDigest === $digest, 409, 'The revision matches the current file.');
                         }
                         $series = $previous->version_series ?? (string) Str::uuid();
@@ -123,6 +132,7 @@ class DocumentController extends Controller
                         'organization_id' => $workspace->organizationId,
                         'name' => $name,
                         'path' => $path,
+                        'storage_disk' => $disk,
                         'sha256' => $digest,
                         'status' => 'pending',
                         'restricted' => $restricted,
@@ -146,12 +156,12 @@ class DocumentController extends Controller
                         DB::table('organizations')->where('id', $workspace->organizationId)->update(['restricted_history' => true]);
                     }
                     $this->notifications->document($document, 'document_uploaded');
-                    IndexDocument::dispatch($document->id);
+                    IndexDocument::dispatch($document->id)->afterCommit();
 
                     return $document;
                 });
             } catch (Throwable $error) {
-                Storage::disk('local')->delete($path);
+                $this->discardUnreferencedUpload($disk, $path);
                 throw $error;
             }
 
@@ -159,9 +169,79 @@ class DocumentController extends Controller
         }) ?: abort(409, 'An identical upload is being processed.');
     }
 
+    private function recoverUpload(Workspace $workspace, Document $existing, UploadedFile $file, string $owner, string $digest): JsonResponse
+    {
+        return Cache::lock('document-edit:'.$existing->id, 60)->get(function () use ($workspace, $existing, $file, $owner, $digest) {
+            $existing = $workspace->documents()->findOrFail($existing->id);
+            if ($this->storage->exists($existing)) {
+                return response()->json($existing);
+            }
+            $disk = $this->storage->configuredDisk();
+            $path = $this->storage->store($file, $owner, $disk);
+            try {
+                $document = DB::transaction(function () use ($workspace, $existing, $digest, $disk, $path) {
+                    $workspace->authorize(write: true, lock: true);
+                    $document = $workspace->documents()->lockForUpdate()->findOrFail($existing->id);
+                    abort_unless($document->sha256 === $digest && $document->path === $existing->path
+                        && $document->storage_disk === $existing->storage_disk && in_array($document->status, ['failed', 'ready'], true), 409,
+                        'The document changed. Refresh and try again.');
+                    if ($document->status === 'ready' && $document->superseded_at === null) {
+                        $this->ensureNoOpenRevision($document, $document->lockFamily());
+                    }
+                    $document->update(['path' => $path, 'storage_disk' => $disk, 'status' => 'pending', 'error' => null,
+                        'index_started_at' => null, 'index_generation' => $document->index_generation + 1]);
+                    IndexDocument::dispatch($document->id, $document->index_generation)->afterCommit();
+
+                    return $document;
+                });
+            } catch (Throwable $error) {
+                $this->discardUnreferencedUpload($disk, $path);
+                throw $error;
+            }
+
+            return response()->json($document, 202);
+        }) ?: abort(409, 'This document is being updated.');
+    }
+
+    private function discardUnreferencedUpload(string $disk, string $path): void
+    {
+        try {
+            if (! Document::where('path', $path)->exists()) {
+                $this->storage->delete($disk, $path);
+            }
+        } catch (Throwable) {
+            Log::warning('knowledge.unreferenced_upload_cleanup_failed', ['disk' => $disk]);
+        }
+    }
+
     public function show(Request $request, int $document): Document
     {
         return Workspace::from($request)->documents()->findOrFail($document);
+    }
+
+    public function download(Request $request, int $document): StreamedResponse
+    {
+        $workspace = Workspace::from($request);
+        $selected = $workspace->documents()->whereKey($document)->where('status', '!=', 'deleting');
+        $record = (clone $selected)->firstOrFail();
+        $file = $this->storage->verifiedRead($record);
+        try {
+            $workspace->authorize();
+            $current = $selected->firstOrFail();
+            abort_unless($current->path === $record->path && $current->storage_disk === $record->storage_disk, 409);
+
+            return response()->streamDownload(function () use ($file): void {
+                try {
+                    fpassthru($file);
+                } finally {
+                    fclose($file);
+                }
+            }, $record->name, ['Content-Type' => 'application/octet-stream', 'Cache-Control' => 'private, no-store',
+                'X-Content-Type-Options' => 'nosniff']);
+        } catch (Throwable $error) {
+            fclose($file);
+            throw $error;
+        }
     }
 
     public function preview(Request $request, int $document, AiService $ai): JsonResponse
@@ -425,12 +505,18 @@ class DocumentController extends Controller
                 $owned = $family->find($document);
                 abort_unless($owned, 404);
                 abort_unless(in_array($owned->status, ['ready', 'failed'], true), 409, 'Wait for indexing to finish.');
+                if (! $this->storage->exists($owned)) {
+                    $error = new DocumentStorageException('original_missing');
+                    $owned->update(['status' => 'failed', 'error' => $error->getMessage(), 'index_started_at' => null]);
+
+                    return response()->json(['message' => $error->getMessage()], 409);
+                }
                 if ($owned->status === 'ready' && $owned->superseded_at === null) {
                     $this->ensureNoOpenRevision($owned, $family);
                 }
                 $owned->update(['status' => 'pending', 'error' => null, 'index_started_at' => null,
                     'index_generation' => $owned->index_generation + 1]);
-                IndexDocument::dispatch($owned->id, $owned->index_generation);
+                IndexDocument::dispatch($owned->id, $owned->index_generation)->afterCommit();
 
                 return response()->json($owned->fresh(), 202);
             });
@@ -464,7 +550,7 @@ class DocumentController extends Controller
                 return response()->json(['message' => 'Could not remove the index. Try deleting the document again.'], 503);
             }
 
-            abort_unless(Storage::disk('local')->delete($owned->path), 503, 'Could not remove the file. Try again.');
+            $this->storage->delete($this->storage->diskFor($owned), $owned->path);
             $owned->delete();
 
             return response()->noContent();

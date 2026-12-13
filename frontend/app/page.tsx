@@ -57,6 +57,7 @@ type Message = { id?: number; role: string; content: string; sources?: Source[] 
 type Page<T> = { data: T[]; last_page: number };
 type PendingUpload = { key: string; file: File; progress?: number; error?: string };
 const fileKey = (file: File) => JSON.stringify([file.name, file.size, file.lastModified]);
+const missingOriginal = 'The original document is unavailable. Re-upload the same file to recover it.';
 const documentPrompts = ['Summarize the selected documents.', 'Extract the key facts from the selected documents.'] satisfies FeatureCopyKey[];
 
 async function api<T>(path: string, token = '', method = 'GET', body?: FormData | object, organization = '', binary = false,
@@ -81,8 +82,9 @@ async function api<T>(path: string, token = '', method = 'GET', body?: FormData 
     .catch(() => { throw new Error(copy.unavailable); });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
+    const storageError = ['original_missing', 'storage_permission', 'storage_unavailable', 'integrity_mismatch'].includes(error?.code);
     const message = response.status === 401 && token ? translateFeature(locale, 'Your session ended. Sign in to continue.')
-      : response.status >= 500 ? copy.unavailable : typeof error?.message === 'string' ? error.message : copy.requestFailed;
+      : response.status >= 500 && !storageError ? copy.unavailable : typeof error?.message === 'string' ? error.message : copy.requestFailed;
     throw Object.assign(new Error(message), { status: response.status });
   }
   if (response.status === 204) return undefined as T;
@@ -222,6 +224,8 @@ export default function Workspace() {
   const followThread = useRef(true);
   const fileInput = useRef<HTMLInputElement>(null);
   const revisionInput = useRef<HTMLInputElement>(null);
+  const recoveryInput = useRef<HTMLInputElement>(null);
+  const recoveryTarget = useRef<number | null>(null);
   const revisionTarget = useRef<number | null>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const attachButton = useRef<HTMLButtonElement>(null);
@@ -301,7 +305,7 @@ export default function Workspace() {
 
   function report(reason: unknown) {
     if (reason instanceof Error && 'status' in reason && reason.status === 401) clearSession();
-    setError(reason instanceof Error ? reason.message : copy.unexpected);
+    setError(reason instanceof Error ? translateInterfaceValue(locale, reason.message) : copy.unexpected);
   }
 
   useEffect(() => {
@@ -625,12 +629,13 @@ export default function Workspace() {
     }
   }
 
-  async function uploadDocument(file: File, { supersedes, baseId = baseFilter, onProgress }: {
-    supersedes?: number; baseId?: string; onProgress?: (percent: number) => void;
+  async function uploadDocument(file: File, { supersedes, recovery, baseId = baseFilter, onProgress }: {
+    supersedes?: number; recovery?: number; baseId?: string; onProgress?: (percent: number) => void;
   } = {}) {
     const body = new FormData();
     body.append('file', file);
-    if (supersedes !== undefined) body.append('supersedes_id', String(supersedes));
+    if (recovery !== undefined) body.append('recover_id', String(recovery));
+    else if (supersedes !== undefined) body.append('supersedes_id', String(supersedes));
     else {
       if (organization && restrictUploads) body.append('restricted', '1');
       if (baseId) body.append('knowledge_base_id', baseId);
@@ -684,9 +689,21 @@ export default function Workspace() {
 
   function retryIndex(id: number) {
     void run('retry-' + id, async () => {
-      const updated = await api<Document>('/documents/' + id + '/retry', token, 'POST', undefined, organization);
-      setDocuments(current => current.map(record => record.id === updated.id ? updated : record));
+      try {
+        const updated = await api<Document>('/documents/' + id + '/retry', token, 'POST', undefined, organization);
+        setDocuments(current => current.map(record => record.id === updated.id ? updated : record));
+      } catch (reason) {
+        if (reason instanceof Error && reason.message === missingOriginal) {
+          setDocuments(current => current.map(doc => doc.id === id ? { ...doc, status: 'failed', error: missingOriginal } : doc));
+        }
+        throw reason;
+      }
     });
+  }
+
+  function reuploadOriginal(id: number) {
+    recoveryTarget.current = id;
+    recoveryInput.current?.click();
   }
 
   function ask(event: FormEvent<HTMLFormElement>) {
@@ -813,7 +830,10 @@ export default function Workspace() {
         status: busy === 'retry-' + id ? t('Retrying…') : doc && (doc.status !== 'ready' || isUsableSource(doc))
           ? documentStatusLabel[doc.status] : t('Unavailable'),
         error: doc?.error ? translateInterfaceValue(locale, doc.error) : undefined,
-        remove: () => removeSource(id), retry: mayManage && doc?.status === 'failed' ? () => retryIndex(id) : undefined };
+        remove: () => removeSource(id),
+        retryLabel: doc?.error === missingOriginal ? t('Re-upload original') : undefined,
+        retry: mayManage && doc?.status === 'failed'
+          ? () => doc.error === missingOriginal ? reuploadOriginal(id) : retryIndex(id) : undefined };
     }),
   ];
   const composeQuestion = <ChatComposer question={question} input={composer} attachButton={attachButton} busy={!!busy || libraryLoading}
@@ -1496,8 +1516,9 @@ export default function Workspace() {
           <button type="button" disabled={!!busy} onClick={() => setAccessDraft(null)}>{t("Cancel")}</button>
         </form>}
         {doc.error && <p className="muted" dir="auto">{translateInterfaceValue(locale, doc.error)}</p>}
-        {mayManage && ['failed', 'ready'].includes(doc.status) && <button type="button" disabled={!!busy} onClick={() => retryIndex(doc.id)}>
-          {doc.status === 'failed' ? (t("Retry indexing")) : (t("Reindex"))}</button>}
+        {mayManage && ['failed', 'ready'].includes(doc.status) && <button type="button" disabled={!!busy}
+          onClick={() => doc.error === missingOriginal ? reuploadOriginal(doc.id) : retryIndex(doc.id)}>
+          {doc.error === missingOriginal ? t('Re-upload original') : doc.status === 'failed' ? t("Retry indexing") : t("Reindex")}</button>}
         {mayManage && <button type="button" className="remove" disabled={!!busy} onClick={() => {
           if (!window.confirm(t('Delete {document}? This removes the uploaded file and its index.').replace('{document}', () => `\u2068${doc.name}\u2069`))) return;
           void run('delete', async () => {
@@ -1509,6 +1530,17 @@ export default function Workspace() {
         }}>{t("Delete")}</button>}
       </div>)}</div>
     </section>}
+    <input type="file" hidden ref={recoveryInput} accept={supportedFiles} onChange={event => {
+      const file = event.currentTarget.files?.[0];
+      const recovery = recoveryTarget.current;
+      event.currentTarget.value = '';
+      recoveryTarget.current = null;
+      if (file && recovery !== null) void run('upload', async () => {
+        validateUpload([file]);
+        await uploadDocument(file, { recovery });
+        setNotice(t('Documents submitted. Check their indexing status in the library.'));
+      });
+    }} />
     </main>
     {showChatLibrary && <SourcePicker documents={documents.filter(item => !item.superseded_at).sort((a, b) => b.id - a.id)} bases={bases}
       selected={selected} loading={libraryLoading} number={numeric}
