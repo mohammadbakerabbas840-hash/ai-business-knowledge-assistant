@@ -1,7 +1,8 @@
 {
   "git": {
     "deploymentEnabled": {
-      "persistent-storage-staging": false
+      "persistent-storage-staging": true
     }
   }
 }
+
