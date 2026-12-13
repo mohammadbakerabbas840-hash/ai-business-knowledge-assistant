@@ -2,7 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { DocumentPreview, type Preview, type PreviewTarget } from './document-preview';
+import { DocumentPreview, OriginalDownloadButton, type DownloadState, type Preview, type PreviewTarget } from './document-preview';
 import { requestChatStream } from './chat-stream';
 import type { SpreadsheetResult } from './spreadsheet-workspace';
 import { ConversationSharing, type SharedThread } from './conversation-sharing';
@@ -58,9 +58,25 @@ type Page<T> = { data: T[]; last_page: number };
 type PendingUpload = { key: string; file: File; progress?: number; error?: string };
 const fileKey = (file: File) => JSON.stringify([file.name, file.size, file.lastModified]);
 const missingOriginal = 'The original document is unavailable. Re-upload the same file to recover it.';
+const downloadErrors: Record<string, FeatureCopyKey> = {
+  original_missing: missingOriginal,
+  storage_permission: 'Private document storage denied access. Contact an administrator.',
+  storage_unavailable: 'Private document storage is temporarily unavailable. Try again.',
+  integrity_mismatch: 'The stored document failed the integrity check. Contact an administrator.',
+};
 const documentPrompts = ['Summarize the selected documents.', 'Extract the key facts from the selected documents.'] satisfies FeatureCopyKey[];
 
-async function api<T>(path: string, token = '', method = 'GET', body?: FormData | object, organization = '', binary = false,
+function attachmentFilename(disposition: string): string | undefined {
+  if (!/^attachment(?:;|$)/i.test(disposition)) return;
+  const encoded = /;\s*filename\*=utf-8''([^;]+)/i.exec(disposition);
+  if (encoded) {
+    try { return decodeURIComponent(encoded[1].trim()); } catch { /* Use the supplied ASCII fallback. */ }
+  }
+  const plain = /;\s*filename=(?:"((?:[^"\\]|\\.)*)"|([^;]+))/i.exec(disposition);
+  return plain?.[1]?.replace(/\\(.)/g, '$1') ?? plain?.[2]?.trim();
+}
+
+async function api<T>(path: string, token = '', method = 'GET', body?: FormData | object, organization = '', binary: boolean | 'original' = false,
   onProgress?: (percent: number) => void, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   const locale = interfaceLocale(document.documentElement.lang);
@@ -78,14 +94,22 @@ async function api<T>(path: string, token = '', method = 'GET', body?: FormData 
     request.onload = () => resolve(new Response(request.responseText, { status: request.status }));
     request.onerror = request.ontimeout = () => reject(new Error(copy.unavailable));
     request.send(body);
-  }) : fetch('/api' + path, { method, headers, signal, body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined }))
+  }) : fetch('/api' + path, { method, headers, signal, cache: binary === 'original' ? 'no-store' : undefined,
+    body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined }))
     .catch(() => { throw new Error(copy.unavailable); });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const storageError = ['original_missing', 'storage_permission', 'storage_unavailable', 'integrity_mismatch'].includes(error?.code);
     const message = response.status === 401 && token ? translateFeature(locale, 'Your session ended. Sign in to continue.')
       : response.status >= 500 && !storageError ? copy.unavailable : typeof error?.message === 'string' ? error.message : copy.requestFailed;
-    throw Object.assign(new Error(message), { status: response.status });
+    throw Object.assign(new Error(message), { status: response.status, code: storageError ? error.code as string : undefined });
+  }
+  if (binary === 'original') {
+    const filename = attachmentFilename(response.headers.get('Content-Disposition') ?? '');
+    if (response.status !== 200 || !filename || response.headers.get('Content-Type')?.split(';')[0] !== 'application/octet-stream') {
+      throw new Error(copy.requestFailed);
+    }
+    return { filename, file: await response.blob() } as T;
   }
   if (response.status === 204) return undefined as T;
   return binary ? (await response.blob()) as T : response.json();
@@ -171,6 +195,8 @@ export default function Workspace() {
   const [documentSort, setDocumentSort] = useState<'recent' | 'name'>('recent');
   const [versionHistory, setVersionHistory] = useState<{ documentId: number; versions: Document[] } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [downloadStates, setDownloadStates] = useState<Partial<Record<number, DownloadState>>>({});
+  const activeDownloads = useRef(new Map<number, AbortController>());
   const [discussionId, setDiscussionId] = useState<number | null>(null);
   const [reviewSubject, setReviewSubject] = useState<ReviewSubject | null>(null);
   const [reviewLink, setReviewLink] = useState<{ id: number; sequence: number } | null>(null);
@@ -239,6 +265,9 @@ export default function Workspace() {
   function switchWorkspace(id: string) {
     setReviewLink(null);
     activeChat.current?.abort('workspace_changed');
+    for (const download of activeDownloads.current.values()) download.abort();
+    activeDownloads.current.clear();
+    setDownloadStates({});
     retryTurn.current = null;
     activeOrganization.current = id;
     setOrganization(id);
@@ -306,6 +335,31 @@ export default function Workspace() {
   function report(reason: unknown) {
     if (reason instanceof Error && 'status' in reason && reason.status === 401) clearSession();
     setError(reason instanceof Error ? translateInterfaceValue(locale, reason.message) : copy.unexpected);
+  }
+
+  async function downloadOriginal(id: number) {
+    if (activeDownloads.current.has(id)) return;
+    const controller = new AbortController();
+    activeDownloads.current.set(id, controller);
+    setDownloadStates(current => ({ ...current, [id]: 'pending' }));
+    let error: DownloadState | undefined;
+    try {
+      const { filename, file } = await api<{ filename: string; file: Blob }>(
+        '/documents/' + id + '/download', token, 'GET', undefined, organization, 'original', undefined, controller.signal);
+      if (!controller.signal.aborted) downloadFile(filename, file);
+    } catch (reason) {
+      if (!controller.signal.aborted) {
+        const failure = reason as { status?: number; code?: string };
+        if (failure.status === 401) report(reason);
+        else error = (failure.code && downloadErrors[failure.code]) || (failure.status === 403 || failure.status === 404
+          ? 'This document is no longer available to you.' : 'Could not download the original. Try again.');
+      }
+    } finally {
+      if (activeDownloads.current.get(id) === controller) {
+        activeDownloads.current.delete(id);
+        setDownloadStates(current => ({ ...current, [id]: error }));
+      }
+    }
   }
 
   useEffect(() => {
@@ -1451,6 +1505,8 @@ export default function Workspace() {
         {(doc.folder || !!doc.tags?.length) && <p className="muted" dir="auto">{[doc.folder, ...(doc.tags ?? [])].filter(Boolean).join(' · ')}</p>}
         {doc.version_series && <span className="status">{t("Version")}{' '}{numeric.format(doc.version_number ?? 1)}{doc.superseded_at ? (" " + t("· Archived")) : ''}</span>}
         {doc.status === 'ready' && <button type="button" onClick={() => setPreviewTarget({ id: doc.id })}>{t("Preview document")}</button>}
+        {doc.status !== 'deleting' && <OriginalDownloadButton state={downloadStates[doc.id]} locale={locale}
+          download={() => void downloadOriginal(doc.id)} />}
         {organization && doc.status === 'ready' && <button type="button" onClick={() => setDiscussionId(doc.id)}>{t("Discuss document")}</button>}
         {organization && doc.status === 'ready' && <button type="button" onClick={() => {
           setReviewSubject({ id: doc.id, name: doc.name, type: 'document' });
@@ -1551,7 +1607,8 @@ export default function Workspace() {
       onSelect={(id, value) => { if (value) setSelected(ids => ids.includes(id) ? ids : [...ids, id]); else removeSource(id); }}
       close={() => setShowChatLibrary(false)} t={t} />}
     {paletteOpen && <CommandPalette actions={paletteActions} close={() => setPaletteOpen(false)} />}
-    {previewTarget && <DocumentPreview target={previewTarget} load={loadPreview} close={() => setPreviewTarget(null)} locale={locale} />}
+    {previewTarget && <DocumentPreview target={previewTarget} load={loadPreview} close={() => setPreviewTarget(null)} locale={locale}
+      downloads={downloadStates} download={downloadOriginal} />}
     {discussionId !== null && <DiscussionDialog key={organization + ':' + discussionId}
       path={'/documents/' + discussionId + '/comments'} title={t("Document discussion")} name={documents.find(item => item.id === discussionId)?.name ?? ''}
       canModerate={mayManage} close={() => setDiscussionId(null)}

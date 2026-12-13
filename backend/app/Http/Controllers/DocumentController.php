@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Laravel\Sanctum\PersonalAccessToken;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
@@ -224,11 +225,17 @@ class DocumentController extends Controller
         $workspace = Workspace::from($request);
         $selected = $workspace->documents()->whereKey($document)->where('status', '!=', 'deleting');
         $record = (clone $selected)->firstOrFail();
+        $credential = $request->bearerToken() === null ? null : $request->user()->currentAccessToken();
         $file = $this->storage->verifiedRead($record);
         try {
+            if ($credential instanceof PersonalAccessToken) {
+                $active = $credential->fresh();
+                abort_if($active === null || $active->expires_at?->isPast(), 401);
+            }
             $workspace->authorize();
             $current = $selected->firstOrFail();
-            abort_unless($current->path === $record->path && $current->storage_disk === $record->storage_disk, 409);
+            abort_unless($current->path === $record->path && $current->storage_disk === $record->storage_disk
+                && $current->sha256 === $record->sha256, 409);
 
             return response()->streamDownload(function () use ($file): void {
                 try {

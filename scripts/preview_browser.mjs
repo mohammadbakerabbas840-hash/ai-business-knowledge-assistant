@@ -23,6 +23,9 @@ const verifyModels = process.argv.includes('--models');
 const probeOldModelCatalog = process.argv.includes('--model-catalog-baseline');
 const verifyInteractions = process.argv.includes('--interactions');
 const verifyStreamFaults = process.argv.includes('--stream-faults');
+const verifyDownload = process.argv.includes('--original-downloads');
+const originalName = 'سياسة العمل 100%.txt';
+const originalText = 'Annual leave is 25 days. Arabic text: الإجازة السنوية. <b>plain text</b>';
 const comparisonWorkbook = verifyWorkbook
   ? (await readFile(new URL('../samples/spreadsheet-acceptance.xlsx', import.meta.url))).toString('base64') : '';
 assert(chromePath && origin, 'Provide the Chrome executable and local disposable frontend URL.');
@@ -117,7 +120,7 @@ try {
     }
     const form = new FormData();
     form.append('file', new File([${verifySpreadsheet ? JSON.stringify('Department,Revenue,Note,Date,Costs,Units,Currency\nSales,10.25,"Annual leave is 25 days. Arabic text: الإجازة السنوية. <b>plain text</b>",2026-01-01,2,1,USD\nSales,12.75,Reviewed,2026-02-01,3,3,USD\nOps,4.00,Reviewed,2026-01-03,1,1,USD\n') : JSON.stringify('Annual leave is 25 days. Arabic text: الإجازة السنوية. <b>plain text</b>')}],
-      ${verifySpreadsheet ? "'policy.csv', { type: 'text/csv' }" : "'policy.txt', { type: 'text/plain' }"}));
+      ${verifySpreadsheet ? "'policy.csv', { type: 'text/csv' }" : JSON.stringify(verifyDownload ? originalName : 'policy.txt') + ", { type: 'text/plain' }"}));
     const document = await send('/documents', { method: 'POST', headers, body: form });
     const deadline = performance.now() + 18000;
     while (performance.now() < deadline) {
@@ -192,7 +195,7 @@ try {
   await evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(el => el.textContent === 'Documents').click()`);
   await waitFor(`[...document.querySelectorAll('button')].some(el => el.textContent === 'Preview document')`, 'Preview action missing');
   await evaluate(`(() => {
-    const card = [...document.querySelectorAll('.document')].find(el => el.textContent.includes(${JSON.stringify(verifySpreadsheet ? 'policy.csv' : 'policy.txt')}));
+    const card = [...document.querySelectorAll('.document')].find(el => el.textContent.includes(${JSON.stringify(verifySpreadsheet ? 'policy.csv' : verifyDownload ? originalName : 'policy.txt')}));
     const opener = [...card.querySelectorAll('button')].find(el => el.textContent === 'Preview document');
     opener.focus();
     opener.click();
@@ -217,6 +220,61 @@ try {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await waitFor(`document.querySelector('dialog[open]') === null`, 'Escape did not dismiss the preview');
   assert.equal(await evaluate('document.activeElement.textContent'), 'Preview document');
+  if (verifyDownload) {
+    const control = (container, label) =>
+      `Array.from(document.querySelectorAll(${JSON.stringify(container + ' button')})).find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
+    const click = async (container, label) => {
+      const button = control(container, label);
+      await waitFor(`Boolean(${button})`, 'Missing download workflow control: ' + label);
+      await evaluate(`${button}.click()`);
+    };
+    const download = async (slot, container, label, key) => {
+      const directory = join(profile, slot);
+      await mkdir(directory);
+      await command('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: directory });
+      const button = control(container, label);
+      await waitFor(`Boolean(${button})`, 'Original download action unavailable in ' + slot);
+      assert(await evaluate(`${button}.focus(); document.activeElement === (${button})`), 'Download button did not receive focus');
+      const code = key === ' ' ? 'Space' : 'Enter';
+      const windowsVirtualKeyCode = key === ' ' ? 32 : 13;
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode, text: key === ' ' ? ' ' : '\r' });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+      let downloaded;
+      for (let attempt = 0; attempt < 150; attempt++) {
+        downloaded = await readFile(join(directory, originalName)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (downloaded) break;
+        await delay(200);
+      }
+      assert(downloaded, 'Original file was not saved in ' + slot + ': ' +
+        await evaluate(`Array.from(document.querySelectorAll('[role="alert"]'), el => el.textContent).join(' ')`));
+      assert.deepEqual(downloaded, Buffer.from(originalText), 'Original bytes changed in ' + slot);
+    };
+    await download('english-list', '.documentGrid:not(.documentTiles) .document', 'Download original', 'Enter');
+    await click('.workspaceMain', 'Grid view');
+    await download('english-grid', '.documentTiles .document', 'Download original', ' ');
+    const chooseLanguage = async (locale, direction) => {
+      await evaluate(`(() => {
+        const select = document.querySelector('header .profileMenu select');
+        select.closest('details').open = true;
+        select.value = ${JSON.stringify(locale)};
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await waitFor(`document.documentElement.dir === ${JSON.stringify(direction)}`, 'Workspace language did not change');
+      await evaluate("document.querySelector('header .profileMenu select').closest('details').open = false");
+    };
+    await chooseLanguage('ar', 'rtl');
+    await click('.documentGrid', 'معاينة المستند');
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
+    await download('arabic-preview', 'dialog[open]', 'تنزيل الملف الأصلي', 'Enter');
+    console.log(JSON.stringify({ originalDownload: ['English list with Enter', 'English grid with Space', 'Arabic RTL preview with Enter'], exactBytes: true, unicodeFilename: true }));
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor("!document.querySelector('dialog[open]')", 'Download preview did not close');
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 800, deviceScaleFactor: 1, mobile: false });
+    await chooseLanguage('en', 'ltr');
+  }
   if (verifyCollaboration || verifyReviews || verifyArabicShare) {
     const click = async label => {
       const selector = `[...document.querySelectorAll('button')].find(el => el.textContent.trim() === ${JSON.stringify(label)} && !el.disabled && el.getClientRects().length)`;

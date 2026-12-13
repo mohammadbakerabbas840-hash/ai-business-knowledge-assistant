@@ -3,6 +3,23 @@
 import { useEffect, useRef, useState } from 'react';
 import { interfaceCopy, interfaceFormattingLocale, type InterfaceLocale } from './interface-copy';
 import { translateFeature } from './interface-language';
+import type { FeatureCopyKey } from './interface-feature-copy';
+
+export type DownloadState = 'pending' | FeatureCopyKey;
+
+export function OriginalDownloadButton({ state, locale, download }: {
+  state?: DownloadState;
+  locale: InterfaceLocale;
+  download: () => void;
+}) {
+  return <>
+    <button type="button" aria-disabled={state === 'pending'} aria-busy={state === 'pending'}
+      onClick={() => { if (state !== 'pending') download(); }}>
+      {translateFeature(locale, state === 'pending' ? 'Downloading original…' : 'Download original')}
+    </button>
+    {state && state !== 'pending' && <span className="error" role="alert">{translateFeature(locale, state)}</span>}
+  </>;
+}
 
 type PassageTarget = { id: number; location?: string; excerpt?: string };
 export type PreviewTarget = PassageTarget & { related?: { entries: PassageTarget[]; index: number } };
@@ -20,11 +37,13 @@ function Highlight({ text, excerpt }: { text: string; excerpt?: string }) {
   return <>{text.slice(0, start)}<mark>{excerpt}</mark>{text.slice(start + excerpt.length)}</>;
 }
 
-export function DocumentPreview({ target, load, close, locale }: {
+export function DocumentPreview({ target, load, close, locale, downloads, download }: {
   target: PreviewTarget;
   load: (id: number, options: Omit<PreviewTarget, 'id'> & { offset: number }) => Promise<Preview>;
   close: () => void;
   locale: InterfaceLocale;
+  downloads: Partial<Record<number, DownloadState>>;
+  download: (id: number) => Promise<void>;
 }) {
   const copy = interfaceCopy[locale];
   const t = (key: 'Previous citation' | 'Next citation') => translateFeature(locale, key);
@@ -77,6 +96,9 @@ export function DocumentPreview({ target, load, close, locale }: {
       <h2 id="preview-title" ref={title} tabIndex={-1}>{copy.preview}</h2>
       <button type="button" onClick={close}>{copy.closePreview}</button>
     </header>
+    <div className="previewPages">
+      <OriginalDownloadButton state={downloads[citation.id]} locale={locale} download={() => void download(citation.id)} />
+    </div>
     {target.related && target.related.entries.length > 1 && <div className="previewPages">
       <button type="button" disabled={citationIndex === 0} onClick={() => moveCitation(citationIndex - 1)}>{t('Previous citation')}</button>
       <button type="button" disabled={citationIndex === target.related.entries.length - 1}

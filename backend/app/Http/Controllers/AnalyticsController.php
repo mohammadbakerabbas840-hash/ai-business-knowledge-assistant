@@ -33,6 +33,17 @@ class AnalyticsController extends Controller
         $count = (int) $totals->requests;
         $counts = fn (string $column) => (clone $events)->whereNotNull($column)
             ->selectRaw($column.', COUNT(*) AS requests')->groupBy($column)->orderByDesc('requests')->limit(30)->get();
+        $providers = (clone $events)->whereNotNull('model')->whereNotIn('model', ['local-router', 'local-excerpts'])
+            ->selectRaw("CASE WHEN model LIKE 'gemini/%' THEN 'gemini' ELSE 'openai' END AS provider")
+            ->selectRaw('COUNT(*) AS requests, SUM(generation_tokens) AS generation_tokens,
+                SUM(estimated_generation_cost_microusd) AS cost, COUNT(estimated_generation_cost_microusd) AS cost_observations')
+            ->groupBy('provider')->orderBy('provider')->get()->map(fn ($provider) => [
+                'provider' => $provider->provider,
+                'requests' => (int) $provider->requests,
+                'generation_tokens' => $provider->generation_tokens === null ? null : (int) $provider->generation_tokens,
+                'estimated_generation_cost_microusd' => $provider->cost === null ? null : (int) $provider->cost,
+                'cost_observations' => (int) $provider->cost_observations,
+            ]);
         $conversations = DB::table('conversations')->where('organization_id', $workspace->organizationId);
         if ($workspace->organizationId === null) {
             $conversations->where('user_id', $workspace->userId);
@@ -47,6 +58,7 @@ class AnalyticsController extends Controller
             'generation_tokens' => $totals->generation_tokens === null ? null : (int) $totals->generation_tokens,
             'estimated_generation_cost_microusd' => $totals->cost === null ? null : (int) $totals->cost,
             'cost_observations' => (int) $totals->cost_observations,
+            'providers' => $providers,
             'documents' => $workspace->documents()->count(), 'failed_documents' => $workspace->documents()->where('status', 'failed')->count(),
             'conversations' => $conversations->count(),
             'daily' => (clone $events)->selectRaw('DATE(created_at) AS day, COUNT(*) AS requests')

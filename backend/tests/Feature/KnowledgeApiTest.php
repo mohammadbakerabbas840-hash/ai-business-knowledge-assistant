@@ -8,6 +8,7 @@ use App\Models\Conversation;
 use App\Models\Document;
 use App\Models\User;
 use App\Services\AiService;
+use App\Services\DocumentStorage;
 use Aws\Command;
 use Aws\Exception\AwsException;
 use GuzzleHttp\Psr7\Response;
@@ -1539,6 +1540,118 @@ class KnowledgeApiTest extends TestCase
         $this->assertSame('s3', $document->fresh()->storage_disk);
         $this->assertSame($content, Storage::disk('local')->get($document->path));
         $this->assertSame($content, Storage::disk('s3')->get($document->path));
+    }
+
+    public function test_original_download_preserves_binary_content_and_unicode_filename_on_both_disks(): void
+    {
+        Storage::fake('local');
+        Storage::fake('s3');
+        config(['filesystems.documents' => 's3']);
+        $owner = User::factory()->create();
+        $headers = ['Authorization' => 'Bearer '.$owner->createToken('download fixture')->plainTextToken];
+        $name = 'سياسة العمل 100%.txt';
+        foreach (['local', 's3'] as $disk) {
+            $contents = $disk." synthetic original\x00\xff\r\n";
+            $path = 'documents/'.$disk.'/synthetic-original';
+            $record = Document::create(['user_id' => $owner->id, 'name' => $name, 'path' => $path,
+                'status' => 'ready', 'sha256' => hash('sha256', $contents), 'storage_disk' => $disk === 's3' ? $disk : null]);
+            Storage::disk($disk)->put($path, $contents);
+
+            $response = $this->getJson('/api/documents/'.$record->id.'/download', $headers)
+                ->assertOk()->assertHeader('Content-Type', 'application/octet-stream')
+                ->assertHeader('X-Content-Type-Options', 'nosniff');
+            $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+            $this->assertStringContainsString('private', $response->headers->get('Cache-Control'));
+            $disposition = $response->headers->get('Content-Disposition');
+            $this->assertStringContainsString("filename*=utf-8''".rawurlencode($name), $disposition);
+            $this->assertStringNotContainsString($path, $disposition);
+            $downloaded = $response->streamedContent();
+            $this->assertSame($contents, $downloaded);
+            $this->assertSame($record->sha256, hash('sha256', $downloaded));
+        }
+    }
+
+    public function test_original_download_refuses_missing_and_corrupt_objects_without_leaking_their_paths(): void
+    {
+        Storage::fake('s3');
+        $user = User::factory()->create();
+        $record = Document::create(['user_id' => $user->id, 'name' => 'policy.txt', 'path' => 'private-object-key',
+            'storage_disk' => 's3', 'status' => 'ready', 'sha256' => hash('sha256', 'Expected synthetic bytes')]);
+        $route = '/api/documents/'.$record->id.'/download';
+        $this->getJson($route)->assertUnauthorized();
+
+        Sanctum::actingAs($user);
+        $this->getJson($route)->assertConflict()->assertJsonPath('code', 'original_missing')->assertDontSee($record->path);
+
+        Storage::disk('s3')->put($record->path, 'Corrupt synthetic bytes');
+        $this->getJson($route)->assertStatus(503)->assertJsonPath('code', 'integrity_mismatch')
+            ->assertDontSee($record->path)->assertDontSee('Corrupt synthetic bytes');
+    }
+
+    public function test_original_download_rechecks_workspace_access_before_streaming(): void
+    {
+        Storage::fake('local');
+        $owner = User::factory()->create();
+        $member = User::factory()->create();
+        Sanctum::actingAs($owner);
+        $org = $this->postJson('/api/organizations', ['name' => 'Download access'])->assertCreated()->json('id');
+        $this->postJson('/api/organizations/'.$org.'/members', ['user_id' => $member->id, 'role' => 'member'])
+            ->assertNoContent();
+        $bytes = 'Restricted synthetic original';
+        $document = Document::create(['user_id' => $owner->id, 'organization_id' => $org,
+            'name' => 'policy.txt', 'path' => 'documents/download-fixture', 'status' => 'ready',
+            'restricted' => true, 'sha256' => hash('sha256', $bytes)]);
+        $grant = ['document_id' => $document->id, 'user_id' => $member->id];
+        Storage::disk('local')->put($document->path, $bytes);
+        $headers = ['X-Organization-Id' => $org];
+        $route = '/api/documents/'.$document->id.'/download';
+        $revoke = false;
+        $original = new DocumentStorage;
+        $this->mock(DocumentStorage::class, function ($storage) use ($original, $grant, &$revoke): void {
+            $storage->shouldReceive('verifiedRead')->twice()->andReturnUsing(function (Document $record) use ($original, $grant, &$revoke) {
+                $stream = $original->verifiedRead($record);
+                if ($revoke) {
+                    DB::table('document_access_grants')->where($grant)->delete();
+                }
+
+                return $stream;
+            });
+        });
+
+        Sanctum::actingAs(User::factory()->create());
+        $this->getJson($route, $headers)->assertNotFound();
+        Sanctum::actingAs($member);
+        $this->getJson($route, $headers)->assertNotFound();
+        DB::table('document_access_grants')->insert($grant);
+        $this->assertSame($bytes, $this->get($route, $headers)->assertOk()->streamedContent());
+
+        $revoke = true;
+        $this->getJson($route, $headers)->assertNotFound()->assertDontSee($bytes);
+        $this->getJson($route, $headers)->assertNotFound();
+    }
+
+    public function test_original_download_refuses_a_bearer_token_revoked_during_the_storage_read(): void
+    {
+        Storage::fake('local');
+        $owner = User::factory()->create();
+        $credential = $owner->createToken('download fixture');
+        $bytes = 'Synthetic token revocation fixture';
+        $document = Document::create(['user_id' => $owner->id, 'name' => 'policy.txt', 'path' => 'documents/token-fixture',
+            'status' => 'ready', 'sha256' => hash('sha256', $bytes)]);
+        Storage::disk('local')->put($document->path, $bytes);
+
+        $original = new DocumentStorage;
+        $this->mock(DocumentStorage::class, function ($storage) use ($original, $credential): void {
+            $storage->shouldReceive('verifiedRead')->once()->andReturnUsing(function (Document $record) use ($original, $credential) {
+                $stream = $original->verifiedRead($record);
+                $credential->accessToken->delete();
+
+                return $stream;
+            });
+        });
+        $this->getJson('/api/documents/'.$document->id.'/download', [
+            'Authorization' => 'Bearer '.$credential->plainTextToken,
+        ])->assertUnauthorized()->assertDontSee($bytes);
     }
 
     public function test_storage_permission_failure_is_distinct_from_a_missing_object(): void
