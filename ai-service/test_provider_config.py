@@ -64,6 +64,12 @@ def test_configuration_errors_do_not_include_private_values(tmp_path):
         assert OPENAI_FIXTURE not in str(error.value)
 
 
+def test_openai_configuration_cannot_use_reserved_local_router_identity(tmp_path):
+    with pytest.raises(ConfigurationError, match="invalid"):
+        load_provider_settings({"AI_MODE": "provider", "OPENAI_API_KEY": OPENAI_FIXTURE,
+                                "OPENAI_MODELS": "local-router"}, {}, tmp_path / "absent")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows local file access is restricted via its ACL")
 def test_posix_rejects_a_group_readable_secrets_file(tmp_path):
     private = tmp_path / "secrets.toml"

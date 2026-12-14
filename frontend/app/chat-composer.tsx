@@ -114,7 +114,7 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
       <p id="composer-model-status" className="composerHint" role="status">{models.status}</p>
       {models.onRetry && <button type="button" disabled={streaming} onClick={models.onRetry}>{t('Retry loading models')}</button>}
     </div>}
-    {blocked && <p className="composerHint" role="status">{hint ?? t('Wait for the selected documents to become available or remove them before sending.')}</p>}
+    {(blocked || hint) && <p className="composerHint" role={blocked ? 'status' : undefined}>{hint ?? t('Wait for the selected documents to become available or remove them before sending.')}</p>}
   </form>;
 }
 

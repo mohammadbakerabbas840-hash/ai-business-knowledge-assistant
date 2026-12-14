@@ -4,6 +4,8 @@ The current release decision is **NO-GO for public hosting**. Use this procedure
 
 ## Build and qualify the release
 
+Use the [release gates and acceptance matrix](RELEASE-GATES.md) when promoting a candidate. Run configuration preflight against protected staging configuration and pass the expected embedding signature from a trusted index inventory. Supply the same approved Git revision to Next.js, Laravel and FastAPI. Verify that revision through the frontend with `python scripts/check_release.py --url <frontend-origin> --revision <git-sha>` and require the aggregate GitHub check. During a failed rollout, return traffic to the previous compatible service set before changing the database or index. Consult the [regression registry](REGRESSION-REGISTRY.md) for the associated tests.
+
 For the frontend, use the checked-in lockfile and the Docker BuildKit npm cache. The Dockerfile validates Linux SWC and Sharp before copying source and building Next.js. Its build context excludes Windows dependencies and local Next.js outputs. If registry downloads stall, use an isolated builder and hydrate the cache from the official tarballs. Validate each archive against the lockfile SHA-512. On a forced no-cache rebuild, mount verified cache inputs and seed the npm cache in the same dependency-install step. Set `NPM_OFFLINE=true` and use `--network none` for the offline build. Keep the npm cache and seed files outside the published image. Record the resulting image ID and compare application source checksums with the release tree before switching any service to that image. [Build evidence](artifacts/knowledge-verify-b8b24b2e1b/frontend-clean-rebuild-final.log)
 
 The 10 December build can be replayed from the repository root with its saved verification inputs.

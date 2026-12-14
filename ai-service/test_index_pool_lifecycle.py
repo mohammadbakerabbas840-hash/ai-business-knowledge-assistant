@@ -2,7 +2,7 @@ from contextvars import copy_context
 
 import pytest
 from fastapi.testclient import TestClient
-from psycopg_pool import PoolClosed
+from psycopg_pool import PoolClosed, PoolTimeout
 
 import index_database
 import main
@@ -23,7 +23,7 @@ def pool_factory(monkeypatch, tmp_path):
             self.borrowed = 0
             self.returned = 0
 
-        def getconn(self):
+        def getconn(self, timeout=None):
             if self.closed:
                 raise PoolClosed("closed")
             self.borrowed += 1
@@ -58,6 +58,29 @@ def test_unused_configured_pool_is_not_opened_on_shutdown(pool_factory, monkeypa
     with TestClient(main.app) as client:
         assert client.get("/health").status_code == 200
     assert pool_factory == []
+
+
+def test_readiness_uses_a_short_checkout_budget_when_the_pool_is_saturated(pool_factory, monkeypatch):
+    monkeypatch.setenv("AI_INDEX_DSN", "synthetic-saturation")
+    original = index_database._new_pool
+    waits = []
+
+    def saturated(dsn):
+        pool = original(dsn)
+
+        def checkout(timeout=None):
+            waits.append(timeout)
+            raise PoolTimeout("Synthetic internal connection detail")
+
+        pool.getconn = checkout
+        return pool
+
+    monkeypatch.setattr(index_database, "_new_pool", saturated)
+    with TestClient(main.app) as client:
+        response = client.get("/ready", headers={"X-Service-Token": "offline-lifecycle-fixture"})
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Service unavailable"}
+    assert waits == [1]
 
 
 def test_lifespans_reuse_then_close_their_own_pool(pool_factory, monkeypatch):

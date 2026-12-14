@@ -75,13 +75,13 @@ def index_errors():
 
 
 class PostgresIndex:
-    def __init__(self, dsn):
+    def __init__(self, dsn, *, acquisition_timeout=None):
         owner = request_index_pool.get()
         self._standalone = IndexPool() if owner is None else None
         try:
             with index_errors():
                 self.pool = (owner or self._standalone).get(dsn)
-                self.connection = self.pool.getconn()
+                self.connection = self.pool.getconn(timeout=acquisition_timeout)
         except Exception:
             if self._standalone is not None:
                 self._standalone.close()
@@ -113,9 +113,9 @@ class PostgresIndex:
                 self._standalone.close()
 
 
-def configured_postgres():
+def configured_postgres(*, acquisition_timeout=None):
     dsn = os.getenv("AI_INDEX_DSN", "").strip()
-    return PostgresIndex(dsn) if dsn else None
+    return PostgresIndex(dsn, acquisition_timeout=acquisition_timeout) if dsn else None
 
 
 def index_write(db, owner, document):

@@ -32,6 +32,105 @@ def client(monkeypatch, tmp_path):
     return TestClient(main.app, headers={"X-Service-Token": "test-secret"})
 
 
+@pytest.mark.parametrize(("model", "question", "answer"), [
+    (None, "Draft a short business introduction.", "Here is a short introduction."),
+    ("gemini/gemini-3.1-flash-lite", "اكتب مقدمة قصيرة.", "هذه مقدمة قصيرة."),
+])
+def test_general_chat_uses_selected_provider_without_index(client, monkeypatch, model, question, answer):
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-gemini")
+    main.provider_settings.cache_clear()
+    monkeypatch.setattr(main, "database", lambda: pytest.fail("General chat opened the index"))
+    monkeypatch.setattr(main, "embed", lambda *_: pytest.fail("General chat requested embeddings"))
+    history = [{"role": "assistant", "content": "Use a formal tone."}]
+
+    async def stream(settings, payload):
+        assert payload["model"] == (model or settings.openai_models[0])
+        assert "response_format" not in payload
+        assert json.loads(payload["messages"][1]["content"])["previous_turns"] == history
+        yield answer, None
+        yield "", {"total_tokens": 5}
+
+    monkeypatch.setattr(main, "stream_provider", stream)
+    events = client.post("/chat/stream", json={"owner_id": "1", "document_ids": [],
+        "question": question, "model": model, "history": history})
+    frames = [json.loads(line) for line in events.text.splitlines()]
+    assert all(frame.get("stage") != "verifying" for frame in frames)
+    final = frames[-1]
+    assert final["type"] == "final" and final["answer"] == answer and final["sources"] == []
+    assert final["usage"] == {"total_tokens": 5}
+    main.provider_settings.cache_clear()
+
+
+def test_general_gemini_request_has_no_document_schema():
+    from dataclasses import replace
+
+    settings = replace(main.provider_settings(), gemini_key="synthetic-gemini",
+                       gemini_models=("gemini/gemini-3.1-flash-lite",))
+    _, _, body = provider_api._gemini_request(settings, {
+        "model": settings.gemini_models[0], "messages": [{"content": "General"}, {"content": "Write a letter"}],
+        "max_completion_tokens": 300,
+    })
+    assert body["generationConfig"] == {"maxOutputTokens": 300}
+
+
+def test_internal_release_metadata_requires_service_auth_and_omits_configuration(client, monkeypatch):
+    monkeypatch.setenv("RELEASE_REVISION", "aabbccd")
+    assert client.get("/version", headers={"X-Service-Token": "wrong"}).status_code == 401
+    assert client.get("/version").json() == {"revision": "aabbccd", "protocol": "1"}
+    monkeypatch.setenv("RELEASE_REVISION", "synthetic-private-value")
+    assert client.get("/version").json() == {"revision": "unidentified", "protocol": "1"}
+    assert client.get("/models", headers={"X-Knowledge-Protocol": "99"}).status_code == 409
+
+
+def test_general_chat_respects_workspace_consent_and_explicit_model(client, monkeypatch):
+    monkeypatch.setattr(main, "provider", lambda *_: pytest.fail("Disallowed request reached a provider"))
+    body = {"owner_id": "org-12345678-1234-1234-1234-123456789abc", "document_ids": [],
+            "question": "Draft an introduction", "model": "gemini/unavailable"}
+    assert client.post("/chat", json=body).status_code == 403
+    assert client.post("/chat", json=body, headers={"X-Allow-Provider": "true"}).status_code == 422
+
+
+@pytest.mark.parametrize(("upstream", "expected"), [(401, "provider_credentials"), (429, "provider_quota")])
+def test_general_stream_reports_provider_failures_without_repeating_generation(client, monkeypatch, upstream, expected):
+    attempts = []
+
+    def respond(request):
+        attempts.append(request.url.path)
+        return httpx.Response(upstream, json={"error": "Synthetic private upstream detail"})
+
+    async def rejected_stream(settings, payload):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            token = provider_api.transport.set((None, http))
+            try:
+                async for event in provider_api.stream_provider(settings, payload):
+                    yield event
+            finally:
+                provider_api.transport.reset(token)
+
+    monkeypatch.setattr(main, "stream_provider", rejected_stream)
+    result = client.post("/chat/stream", json={"owner_id": "1", "document_ids": [], "question": "Draft an email"})
+    assert json.loads(result.text.splitlines()[-1]) == {"type": "error", "status": 502, "code": expected}
+    assert len(attempts) == 1
+    assert "Synthetic private upstream detail" not in result.text
+
+
+def test_fictional_cv_assessment_uses_rubric_and_verified_evidence(client, monkeypatch):
+    excerpt = "The fictional applicant maintained three project dashboards."
+    upload(client, text=excerpt)
+
+    def provider(_operation, payload):
+        assert "state the rubric" in payload["messages"][0]["content"]
+        request = json.loads(payload["messages"][1]["content"])
+        assert "dashboard maintenance" in request["question"]
+        return model_claims("The fictional applicant maintained three project dashboards.", 1, excerpt)
+
+    monkeypatch.setattr(main, "provider", provider)
+    response = client.post("/chat", json={"owner_id": "1", "document_ids": ["1"],
+        "question": "Assess this fictional CV using dashboard maintenance as a rubric criterion."})
+    assert response.status_code == 200
+    assert response.json()["sources"][0]["excerpt"] == excerpt
+
+
 def upload(client, owner="1", document="1", text="Annual leave is 20 days.", generation=None):
     data = {"owner_id": owner, "document_id": document}
     if generation is not None:
@@ -651,7 +750,7 @@ def test_inflight_duplicate_never_embeds_and_deleted_generation_cannot_commit(cl
 def test_readiness_detects_read_only_vector_index(client, monkeypatch, tmp_path):
     assert upload(client).status_code == 200
     index = tmp_path / "knowledge.sqlite"
-    monkeypatch.setattr(main, "database", lambda: sqlite3.connect(index.as_uri() + "?mode=ro", uri=True))
+    monkeypatch.setattr(main, "database", lambda **_: sqlite3.connect(index.as_uri() + "?mode=ro", uri=True))
     assert client.get("/health").status_code == 200
     ready = client.get("/ready")
     assert ready.status_code == 503

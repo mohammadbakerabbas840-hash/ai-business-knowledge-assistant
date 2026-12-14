@@ -4,13 +4,17 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  RELEASE_REVISION: ${{ github.sha }}
 
 jobs:
   synthetic-regression:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       NEXT_TELEMETRY_DISABLED: "1"
+      AI_MODE: local
+      LARAVEL_URL: http://127.0.0.1:8000
     steps:
       - uses: actions/checkout@v5
       - uses: shivammathur/setup-php@v2
@@ -34,13 +38,15 @@ jobs:
       - name: Setup local fixture environment
         run: |
           python scripts/configure_local.py
+          python scripts/check_configuration.py --ai-env ai-service/.env --laravel-env backend/.env --indexed-with local-excerpts
           cd backend
           php artisan key:generate --no-interaction
           php artisan migrate --no-interaction
       - name: Unit and service integration tests
         run: |
           (cd backend && php artisan test --compact)
-          python -m pytest -q ai-service scripts/test_local_backup.py scripts/test_benchmark.py
+          python -m pytest -q ai-service scripts/test_local_backup.py scripts/test_benchmark.py scripts/test_configuration.py scripts/test_check_persistence.py
+          node --test frontend/release-settings.test.mjs
           npm --prefix frontend run build
           mkdir -p artifacts
           node frontend/interface-audit.mjs > artifacts/interface-audit.json
@@ -48,6 +54,7 @@ jobs:
         run: |
           python scripts/benchmark.py --split development --output artifacts --gate
           python scripts/benchmark.py --split held-out --output artifacts --gate
+          python scripts/check_rag_holdouts.py --output artifacts/generalization
           python scripts/benchmark_corrective.py --output artifacts/corrective
       - name: End-to-end smoke test
         run: |
@@ -62,6 +69,7 @@ jobs:
           python scripts/evaluate.py
           python scripts/evaluate_organizations.py
           python scripts/load_local_readiness.py
+          python scripts/check_release.py --url http://127.0.0.1:3000 --revision "$RELEASE_REVISION"
       - name: Dependency advisory checks
         run: |
           composer audit --locked --working-dir=backend
@@ -75,13 +83,16 @@ jobs:
           path: artifacts/
 
   container-smoke:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       COMPOSE_PROJECT_NAME: knowledge-smoke
       AI_MODE: local
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
       - name: Build and start synthetic PostgreSQL stack
         run: |
           {
@@ -96,6 +107,110 @@ jobs:
           curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:3000 >/dev/null
           python3 scripts/evaluate.py
           python3 scripts/evaluate_organizations.py
+          python3 scripts/check_release.py --url http://127.0.0.1:3000 --revision "$RELEASE_REVISION"
+          python3 scripts/check_persistence.py --project "$COMPOSE_PROJECT_NAME"
+      - name: Verify browser auth, locale, chat, downloads and collaboration
+        run: |
+          chrome="$(command -v google-chrome)"
+          origin=http://127.0.0.1:3000
+          # All browser registrations and sign-ins use the same proxy address.
+          # Allow each fixture batch its normal authentication rate-limit window.
+          sleep 61
+          node scripts/preview_browser.mjs "$chrome" "$origin" --auth
+          sleep 61
+          node scripts/preview_browser.mjs "$chrome" "$origin" --models
+          node scripts/preview_browser.mjs "$chrome" "$origin" --composer
+          node scripts/preview_browser.mjs "$chrome" "$origin" --stream-chat --stream-faults
+          node scripts/preview_browser.mjs "$chrome" "$origin" --original-downloads
+          node scripts/preview_browser.mjs "$chrome" "$origin" --collaboration --reviews
+          sleep 61
+          node scripts/preview_browser.mjs "$chrome" "$origin" --spreadsheet
       - name: Remove synthetic stack
         if: always()
         run: docker compose down --volumes
+
+  postgres-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: knowledge
+          POSTGRES_PASSWORD: synthetic-ci-only
+          POSTGRES_DB: knowledge_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U knowledge -d knowledge_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_PORT: ${{ job.services.postgres.ports[5432] }}
+      DB_DATABASE: knowledge_ci
+      DB_USERNAME: knowledge
+      DB_PASSWORD: synthetic-ci-only
+      RUN_PG_NOTIFICATION_BARRIER: "1"
+      AI_MODE: local
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          extensions: pdo_pgsql, pgsql, mbstring
+          coverage: none
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install locked dependencies
+        run: |
+          composer install --working-dir=backend --no-interaction --prefer-dist
+          python -m pip install -r ai-service/requirements.lock.txt
+      - name: Verify PostgreSQL authorization and overlapping transactions
+        run: |
+          python scripts/configure_local.py
+          cd backend
+          php artisan key:generate --no-interaction
+          php vendor/phpunit/phpunit/phpunit --fail-on-skipped
+      - name: Verify PostgreSQL vector persistence, leasing and import
+        env:
+          PGPASSWORD: synthetic-ci-only
+          TEST_PGVECTOR_IMPORT: "1"
+        run: |
+          for database in vector_ci import_ci; do
+            createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USERNAME" "$database"
+            psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USERNAME" -d "$database" -v ON_ERROR_STOP=1 -f ai-service/index_schema.sql
+          done
+          export TEST_PGVECTOR_DSN="postgresql://$DB_USERNAME:$PGPASSWORD@$DB_HOST:$DB_PORT/vector_ci"
+          python -m pytest -q ai-service/test_postgres_index.py -k 'not sqlite' --junitxml=/tmp/vector-test.xml
+          export TEST_PGVECTOR_DSN="postgresql://$DB_USERNAME:$PGPASSWORD@$DB_HOST:$DB_PORT/import_ci"
+          python -m pytest -q ai-service/test_postgres_index.py -k sqlite --junitxml=/tmp/import-test.xml
+          python - <<'PY'
+          from xml.etree import ElementTree
+          for name, expected in (("vector", 2), ("import", 1)):
+              tests = list(ElementTree.parse(f"/tmp/{name}-test.xml").iter("testcase"))
+              if len(tests) != expected or any(test.find("skipped") is not None for test in tests):
+                  raise SystemExit(f"{name} PostgreSQL gate missed mandatory test cases")
+          PY
+
+  release-gate:
+    runs-on: ubuntu-24.04
+    if: ${{ always() }}
+    needs: [synthetic-regression, container-smoke, postgres-regression]
+    steps:
+      - name: Require all automated qualification jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          checks = json.loads(os.environ["RESULTS"])
+          required = {"synthetic-regression", "container-smoke", "postgres-regression"}
+          failed = sorted(job for job in required | checks.keys() if checks.get(job, {}).get("result") != "success")
+          if failed:
+              raise SystemExit("Release gate failed: " + ", ".join(failed))
+          PY

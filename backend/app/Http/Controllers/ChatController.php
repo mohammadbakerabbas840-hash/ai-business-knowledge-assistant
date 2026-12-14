@@ -9,6 +9,8 @@ use App\Models\Organization;
 use App\Services\AiService;
 use App\Services\Workspace;
 use App\Services\WorkspaceUsage;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\JsonResponse;
@@ -90,29 +92,66 @@ class ChatController extends Controller
     private function prepare(Request $request, bool $stream): array
     {
         $started = hrtime(true);
+        $regenerating = $stream && $request->filled('regenerate_message_id');
         $data = $request->validate([
-            'question' => ['required', 'string', 'max:4000'],
-            'document_ids' => ['present', 'array', 'list', 'max:20'],
+            'question' => $regenerating ? ['missing'] : ['required', 'string', 'max:4000'],
+            'document_ids' => [$regenerating ? 'missing' : 'present', 'array', 'list', 'max:20'],
             'document_ids.*' => ['required', 'integer', 'distinct', 'min:1'],
-            'conversation_id' => ['nullable', 'integer', 'min:1'],
+            'conversation_id' => ['required_with:regenerate_message_id', 'nullable', 'integer', 'min:1'],
             'model' => ['nullable', 'string', 'max:100'],
+            'regenerate_message_id' => $stream ? ['sometimes', 'required', 'integer', 'min:1'] : ['missing'],
             ...($stream ? ['client_turn_id' => ['required', 'uuid']] : []),
         ]);
         $workspace = Workspace::from($request);
         $conversation = isset($data['conversation_id'])
             ? $workspace->conversations()->findOrFail($data['conversation_id']) : null;
+        $messages = $conversation?->messages();
+        if ($regenerating) {
+            $target = $conversation->messages()->where('role', 'assistant')->findOrFail($data['regenerate_message_id']);
+            $prompt = $conversation->messages()->where('role', 'user')->where('id', '<', $target->id)
+                ->reorder('id', 'desc')->firstOrFail();
+            abort_unless(is_array($target->context_document_ids) && $target->context_document_ids === $prompt->context_document_ids,
+                409, 'The source selection for this answer could not be verified.');
+            $data['question'] = $prompt->content;
+            $data['document_ids'] = $target->context_document_ids;
+            $messages->where('id', '<', $prompt->id);
+        }
         $generations = $workspace->documents()->whereIn('id', $data['document_ids'])->retrievable()
             ->orderBy('id')->pluck('index_generation', 'id')->all();
         abort_unless(count($generations) === count($data['document_ids']), 422, 'Select current indexed versions from this workspace.');
-        $history = $conversation?->messages()->where('role', 'user')->reorder('id', 'desc')->limit(12)
-            ->get(['id', 'content', 'context_document_ids'])
-            ->filter(fn ($message) => $message->context_document_ids
-                && ! array_diff($message->context_document_ids, $data['document_ids']))
-            ->take(3)->reverse()->values()->map(fn ($message) => mb_substr($message->content, 0, 1000))->all() ?? [];
+        $history = $data['document_ids'] === [] ? $this->generalHistory($messages)
+            : ($messages?->where('role', 'user')->reorder('id', 'desc')->limit(12)
+                ->get(['id', 'content', 'context_document_ids'])
+                ->filter(fn ($message) => $message->context_document_ids
+                    && ! array_diff($message->context_document_ids, $data['document_ids']))
+                ->take(3)->reverse()->values()->map(fn ($message) => mb_substr($message->content, 0, 1000))->all() ?? []);
         Log::info('knowledge.chat_stage', ['request_id' => $request->attributes->get('request_id'),
             'stage' => 'authorization_and_history', 'latency_ms' => $this->elapsed($started)]);
 
         return [$workspace, $data, $conversation, $generations, $history];
+    }
+
+    private function generalHistory(?HasMany $messages): array
+    {
+        if ($messages === null) {
+            return [];
+        }
+
+        $answer = null;
+        foreach ($messages->reorder('id', 'desc')->limit(12)->get(['id', 'role', 'content', 'context_document_ids']) as $message) {
+            if ($message->role === 'assistant') {
+                $answer ??= $message;
+            } elseif ($message->role === 'user' && $message->context_document_ids === [] && $answer?->context_document_ids === []) {
+                return [
+                    ['role' => 'user', 'content' => mb_substr($message->content, 0, 1000)],
+                    ['role' => 'assistant', 'content' => mb_substr($answer->content, 0, 1000)],
+                ];
+            } else {
+                $answer = null;
+            }
+        }
+
+        return [];
     }
 
     public function store(Request $request, AiService $ai, WorkspaceUsage $usage): JsonResponse
@@ -148,7 +187,10 @@ class ChatController extends Controller
     public function stream(Request $request, AiService $ai, WorkspaceUsage $usage): StreamedResponse
     {
         [$workspace, $data, $conversation, $generations, $history] = $this->prepare($request, true);
-        $key = hash('sha256', json_encode([$workspace->userId, $workspace->indexOwner(), $data], JSON_THROW_ON_ERROR));
+        $target = isset($data['regenerate_message_id']) ? (int) $data['regenerate_message_id'] : null;
+        $key = hash('sha256', json_encode([$workspace->userId, $workspace->indexOwner(), $data,
+            ...($target === null ? [] : [$generations]),
+        ], JSON_THROW_ON_ERROR));
         $credential = $request->user()->currentAccessToken();
         $policy = fn () => $workspace->organizationId === null ? null
             : Organization::query()->find($workspace->organizationId, ['allows_provider_processing', 'provider_model'])?->getAttributes();
@@ -168,7 +210,7 @@ class ChatController extends Controller
             abort_unless($current === $generations && $initialPolicy === $policy(), 409);
         };
 
-        return response()->stream(function () use ($workspace, $data, $conversation, $history, $key, $ai, $usage, $authorize, $generations, $requestId) {
+        return response()->stream(function () use ($workspace, $data, $conversation, $history, $key, $ai, $usage, $authorize, $generations, $requestId, $target) {
             $emit = static function (array $event): void {
                 echo json_encode($event, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)."\n";
                 if (! app()->runningUnitTests()) {
@@ -181,7 +223,7 @@ class ChatController extends Controller
             $start = hrtime(true);
             $reserved = false;
             $answer = null;
-            $lock = Cache::lock('chat-turn:'.$key, 190);
+            $lock = Cache::lock($target === null ? 'chat-turn:'.$key : 'chat-regeneration:'.$target, 190);
             $ownsLock = false;
             $previousAbort = ignore_user_abort(true);
             $outcome = 'started';
@@ -204,9 +246,12 @@ class ChatController extends Controller
 
                     return;
                 }
+                if ($target !== null) {
+                    $this->requireLatestAnswer($conversation, $target);
+                }
                 $usage->reserve($workspace);
                 $reserved = true;
-                $emit(['type' => 'status', 'stage' => 'retrieving']);
+                $emit(['type' => 'status', 'stage' => $data['document_ids'] === [] ? 'generating' : 'retrieving']);
                 if (connection_aborted()) {
                     $outcome = 'client_disconnect';
 
@@ -258,7 +303,11 @@ class ChatController extends Controller
                     $phase = 'reading_upstream';
                 }
             } catch (Throwable $error) {
-                $status = $error instanceof HttpExceptionInterface ? $error->getStatusCode() : 503;
+                $status = match (true) {
+                    $error instanceof HttpExceptionInterface => $error->getStatusCode(),
+                    $error instanceof ModelNotFoundException => 404,
+                    default => 503,
+                };
                 $exception = $error::class;
                 $reason = in_array($error->getMessage(), ['incomplete_upstream_frame', 'upstream_final_missing', 'upstream_read_timeout'], true)
                     ? $error->getMessage() : null;
@@ -290,6 +339,12 @@ class ChatController extends Controller
         ]);
     }
 
+    private function requireLatestAnswer(Conversation $conversation, int $target): void
+    {
+        $latest = $conversation->messages()->reorder('id', 'desc')->first(['id']);
+        abort_unless($latest?->id === $target, 409, 'The conversation has changed. Refresh and try again.');
+    }
+
     private function saveTurn(Workspace $workspace, array $data, ?Conversation $conversation, array $answer, array $generations, ?string $key = null): array
     {
         unset($answer['configured_model']);
@@ -298,6 +353,9 @@ class ChatController extends Controller
             $workspace->authorize(lock: true);
             if ($conversation !== null) {
                 Conversation::whereKey($conversation->id)->lockForUpdate()->firstOrFail();
+                if (isset($data['regenerate_message_id'])) {
+                    $this->requireLatestAnswer($conversation, (int) $data['regenerate_message_id']);
+                }
             }
             if ($workspace->organizationId !== null) {
                 $prior = [];
@@ -324,20 +382,23 @@ class ChatController extends Controller
                 'title' => Str::limit($data['question'], 100),
                 'tracks_access' => $workspace->organizationId !== null,
             ]);
-            $contextDocuments = $answer['model'] === 'local-router' ? [] : $data['document_ids'];
+            $contextDocuments = $data['document_ids'];
             if ($workspace->organizationId !== null && $contextDocuments) {
                 DB::table('conversation_documents')->insertOrIgnore(array_map(
                     fn ($document) => ['conversation_id' => $conversation->id, 'document_id' => $document],
                     $contextDocuments,
                 ));
             }
-            $conversation->messages()->create([
-                'role' => 'user',
-                'content' => $data['question'],
-                'context_document_ids' => $contextDocuments,
-            ]);
+            if (! isset($data['regenerate_message_id'])) {
+                $conversation->messages()->create([
+                    'role' => 'user',
+                    'content' => $data['question'],
+                    'context_document_ids' => $contextDocuments,
+                ]);
+            }
             $message = $conversation->messages()->create([
                 'role' => 'assistant', 'content' => $answer['answer'], 'sources' => $answer['sources'], 'model' => $answer['model'],
+                'context_document_ids' => $contextDocuments,
                 ...($key === null ? [] : ['client_turn_key' => $key]),
             ]);
             $answer['assistant_message_id'] = $message->id;

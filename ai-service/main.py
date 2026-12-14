@@ -33,7 +33,7 @@ from evidence import checked_claims, instruction_like, screening_enabled
 from query_router import Intent, Route, calculate, classify
 from comparison import compare_documents
 from report_export import ReportExport, render_report
-from provider_config import GEMINI_PREFIX, OPENAI_ENDPOINT, provider_settings
+from provider_config import GEMINI_PREFIX, LOCAL_MODEL, provider_settings
 from provider_api import LIMITS, ProviderError, call_provider, correlation, resolved_model, stream_provider, transport
 
 
@@ -62,6 +62,7 @@ app = FastAPI(title="Business Assistant AI", version="0.1.0", lifespan=lifespan)
 logger = logging.getLogger("uvicorn.error")
 request_id = ContextVar("request_id", default="")
 INDEX_LEASE_SECONDS = 330
+RELEASE_PROTOCOL = "1"
 
 
 def stage_elapsed(stage, started):
@@ -113,16 +114,18 @@ OwnerNamespace = Annotated[str, StringConstraints(pattern=r"^(?:[1-9][0-9]{0,17}
 HistoryEntry = Annotated[str, StringConstraints(max_length=1000)]
 
 
-def authorize(x_service_token: str = Header(default="")):
+def authorize(x_service_token: str = Header(default=""), x_knowledge_protocol: str | None = Header(default=None)):
     started = time.monotonic()
     expected = os.getenv("AI_SERVICE_TOKEN", "")
     if not expected or not secrets.compare_digest(x_service_token.encode(), expected.encode()):
         raise HTTPException(401, "Invalid service credentials")
+    if x_knowledge_protocol is not None and x_knowledge_protocol != RELEASE_PROTOCOL:
+        raise HTTPException(409, "Incompatible AI service protocol")
     stage_elapsed("service_auth", started)
 
 
-def database():
-    postgres = configured_postgres()
+def database(*, acquisition_timeout: float | None = None):
+    postgres = configured_postgres(acquisition_timeout=acquisition_timeout)
     if postgres is not None:
         return postgres
     folder = Path(os.getenv("AI_DATA_DIR", "data"))
@@ -165,9 +168,6 @@ def embed(texts):
         raise HTTPException(502, "Embedding provider returned invalid vectors") from None
 
 
-LOCAL_MODEL = "local-excerpts"
-
-
 def local_index():
     return provider_settings().mode == "local"
 
@@ -178,13 +178,7 @@ def require_provider_permission(owner_id: str, allowed: bool) -> None:
 
 
 def embedding_model():
-    if local_index():
-        return LOCAL_MODEL
-    settings = provider_settings()
-    model, base = settings.embedding_model, settings.openai_url
-    if base == OPENAI_ENDPOINT:
-        return model
-    return model + "@" + hashlib.sha256(base.encode()).hexdigest()[:16]
+    return provider_settings().embedding_signature
 
 
 @app.get("/models", dependencies=[Depends(authorize)])
@@ -205,13 +199,23 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/version", dependencies=[Depends(authorize)])
+def release_version() -> dict[str, str]:
+    revision = os.getenv("RELEASE_REVISION") or os.getenv("RENDER_GIT_COMMIT", "")
+    return {"revision": revision if re.fullmatch(r"[0-9a-f]{7,40}", revision) else "unidentified",
+            "protocol": RELEASE_PROTOCOL}
+
+
 @app.get("/ready", dependencies=[Depends(authorize)])
-def ready():
+def ready(response: Response):
+    response.headers["X-Knowledge-Protocol"] = RELEASE_PROTOCOL
     try:
-        db = database()
+        db = database(acquisition_timeout=1)
         try:
             if isinstance(db, PostgresIndex):
                 with db:
+                    db.execute("SET LOCAL statement_timeout TO '1s'")
+                    db.execute("SET LOCAL lock_timeout TO '1s'")
                     db.execute("UPDATE chunks SET model=model WHERE FALSE")
                     db.execute("SELECT generation FROM index_generations LIMIT 0")
                     db.execute("SELECT token FROM index_leases LIMIT 0")
@@ -422,13 +426,19 @@ def remove(owner_id: OwnerNamespace, document_id: Identifier):
         db.close()
 
 
+class ConversationEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    content: HistoryEntry
+
+
 class Question(BaseModel):
     model_config = ConfigDict(extra="forbid")
     owner_id: OwnerNamespace
     document_ids: list[Identifier] = Field(max_length=20)
     question: str = Field(min_length=1, max_length=4000)
     model: str | None = Field(default=None, max_length=100)
-    history: list[HistoryEntry] = Field(default_factory=list, max_length=3)
+    history: list[HistoryEntry | ConversationEntry] = Field(default_factory=list, max_length=3)
 
 
 class IndexStatusRequest(BaseModel):
@@ -700,7 +710,8 @@ async def generation_events(settings, payload, sources, finalize):
         async with aclosing(stream_provider(settings, payload)) as stream:
             async for delta, usage in stream:
                 if usage is not None:
-                    yield chat_event("status", {"stage": "verifying"})
+                    if sources:
+                        yield chat_event("status", {"stage": "verifying"})
                     answer = finalize(buffer, usage)
                     logger.info("rag.chat_final request_id=%s model=%s", request_id.get(), answer.get("model"))
                     yield chat_event("final", answer)
@@ -708,6 +719,8 @@ async def generation_events(settings, payload, sources, finalize):
                 buffer += delta
                 if len(buffer) > 48_000:
                     raise HTTPException(502, "AI provider response was too large")
+                if not sources:
+                    continue
                 if not cursor:
                     prefix = re.match(r'^\s*\{\s*"claims"\s*:\s*\[', buffer)
                     if not prefix:
@@ -754,16 +767,18 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
     def direct(answer, outcome="answered"):
         return routed({"answer": answer, "sources": [], "model": "local-router", "usage": {}}, outcome)
 
-    if route.intent == Intent.CONVERSATION:
+    general = not request.document_ids
+    general_provider = general and not local_index()
+    if route.intent == Intent.CONVERSATION and not general_provider:
         return direct(routing_reply(request.question, "greeting"))
-    if route.calculation is not None:
+    if route.calculation is not None and (not general_provider or request.model is None):
         value = calculate(route.calculation)
         return direct(value if value is not None else routing_reply(request.question, "zero"))
-    if route.intent == Intent.AMBIGUOUS:
+    if route.intent == Intent.AMBIGUOUS and not general_provider:
         return direct(routing_reply(request.question, "clarify"), "clarification")
-    if not request.document_ids:
+    if general and not general_provider:
         return direct(routing_reply(request.question, "documents"), "documents_required")
-    if route.document_position and route.document_position > len(request.document_ids):
+    if not general and route.document_position and route.document_position > len(request.document_ids):
         return direct(routing_reply(request.question, "reference"), "clarification")
     require_provider_permission(request.owner_id, x_allow_provider)
     organization = request.owner_id.startswith("org-") and not local_index()
@@ -782,6 +797,9 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         if streaming:
             raise ProviderError("provider_model_unavailable", 422)
         raise HTTPException(422, "The selected model is unavailable")
+    if general:
+        route = Route(Intent.CONVERSATION, "general_provider")
+        return general_answer(request, settings, model, routed, streaming)
     db = database()
     try:
         placeholders = ",".join("?" for _ in request.document_ids)
@@ -792,7 +810,7 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
     missing = sorted(set(request.document_ids) - {row["document"] for row in rows})
     if missing:
         raise MissingDocumentIndex(missing, streaming=streaming)
-    history = request.history[-2:] if route.intent == Intent.FOLLOW_UP or route.contextual else []
+    history = [entry for entry in request.history if isinstance(entry, str)][-2:] if route.intent == Intent.FOLLOW_UP or route.contextual else []
     if route.document_position is not None:
         referenced = request.document_ids[route.document_position - 1]
         rows = [row for row in rows if row["document"] == referenced]
@@ -856,7 +874,9 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
                 "they request another one. If evidence is insufficient or the question is materially ambiguous, return an empty claims array. "
                 "Return JSON with claims, an array of objects with text (one supported claim without citation markers) "
                 "and evidence (an array of objects with integer source_id and a short exact verbatim quote from that source). "
-                "Every important statement needs its own evidence quote. Leave quote text in the original source language."
+                "Every important statement needs its own evidence quote. Leave quote text in the original source language. "
+                "For a requested assessment, state the rubric and mark judgments and recommendations as interpretations. "
+                "Support each judged finding with evidence and flag criteria the documents cannot establish."
             )},
             {"role": "user", "content": json.dumps({"question": request.question, "previous_questions_for_context": history, "sources": sources}, ensure_ascii=False)}],
         "response_format": {"type": "json_object"}, "temperature": 0.2, "max_completion_tokens": 1200}
@@ -888,6 +908,47 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         text = response["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
         raise HTTPException(502, "AI provider returned invalid citations") from None
+    return finalize(text, response.get("usage"), response.get("model"))
+
+
+def general_answer(request, settings, model, routed, streaming):
+    history = [entry.model_dump() for entry in request.history if isinstance(entry, ConversationEntry)]
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": (
+                "Respond to the latest request as a general assistant in the user's language unless asked otherwise. "
+                "Use previous turns only as conversation context. No workspace documents were supplied. "
+                "Do not claim to have read them or invent document citations. Acknowledge meaningful uncertainty."
+            )},
+            {"role": "user", "content": json.dumps(
+                {"request": request.question, "previous_turns": history}, ensure_ascii=False)},
+        ],
+        "temperature": 0.2,
+        "max_completion_tokens": 1200,
+    }
+
+    def finalize(text, raw_usage, reported_model=None):
+        answer = text.strip() if isinstance(text, str) else ""
+        if not answer or len(answer) > 16_000 or settings.contains_key(answer):
+            raise HTTPException(502, "AI provider returned an invalid response")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        actual_model = resolved_model(settings, model, reported_model or usage.get("_reported_model"))
+        return routed({
+            "answer": answer, "sources": [], "model": actual_model,
+            **({"configured_model": model} if actual_model != model else {}),
+            "usage": {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                      if type(usage.get(key)) is int and usage[key] >= 0},
+        })
+
+    if streaming:
+        return generation_events(settings, payload, [], finalize)
+    response = provider("chat/completions", payload)
+    try:
+        choice = response["choices"][0]
+        text = choice["message"]["content"] if choice.get("finish_reason") in {None, "stop"} else None
+    except (AttributeError, KeyError, IndexError, TypeError):
+        raise HTTPException(502, "AI provider returned an invalid response") from None
     return finalize(text, response.get("usage"), response.get("model"))
 
 

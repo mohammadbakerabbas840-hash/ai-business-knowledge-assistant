@@ -40,6 +40,7 @@ services:
   ai:
     build: ./ai-service
     environment:
+      RELEASE_REVISION: ${RELEASE_REVISION:-}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Set AI_SERVICE_TOKEN in .env}
       AI_MODE: ${AI_MODE:-local}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -52,6 +53,7 @@ services:
       GEMINI_MODELS: ${GEMINI_MODELS:-}
       AI_GENERATION_PROVIDER: ${AI_GENERATION_PROVIDER:-openai}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      AI_INDEX_DSN: ${AI_INDEX_DSN:-}
       RAG_CORRECTIVE_ENABLED: ${RAG_CORRECTIVE_ENABLED:-false}
       RAG_CORRECTIVE_MAX_ROWS: ${RAG_CORRECTIVE_MAX_ROWS:-1000}
       RAG_CORRECTIVE_BUDGET_MS: ${RAG_CORRECTIVE_BUDGET_MS:-100}
@@ -84,6 +86,7 @@ services:
   api:
     build: ./backend
     environment: &api-env
+      RELEASE_REVISION: ${RELEASE_REVISION:-}
       APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
       APP_ENV: production
       APP_DEBUG: "false"
@@ -131,7 +134,10 @@ services:
         condition: service_healthy
     command: ["php", "artisan", "schedule:work", "--no-interaction"]
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        RELEASE_REVISION: ${RELEASE_REVISION:-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

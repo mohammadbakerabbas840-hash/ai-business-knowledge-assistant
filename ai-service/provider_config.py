@@ -2,6 +2,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ from dotenv import dotenv_values
 SERVICE_DIR = Path(__file__).resolve().parent
 OPENAI_ENDPOINT = "https://api.openai.com/v1"
 GEMINI_PREFIX = "gemini/"
+LOCAL_MODEL = "local-excerpts"
 KEY_NAMES = ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 _OPENAI_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,99}")
 _GEMINI_MODEL = re.compile(r"gemini-[a-z0-9][a-z0-9.-]{0,84}")
@@ -42,6 +44,14 @@ class ProviderSettings:
 
     def contains_key(self, value: str) -> bool:
         return any(key and key in value for key in (self.openai_key, self.gemini_key))
+
+    @property
+    def embedding_signature(self) -> str:
+        if self.mode == "local":
+            return LOCAL_MODEL
+        if self.openai_url == OPENAI_ENDPOINT:
+            return self.embedding_model
+        return self.embedding_model + "@" + hashlib.sha256(self.openai_url.encode()).hexdigest()[:16]
 
 
 def private_toml(path: Path) -> dict:
@@ -118,7 +128,7 @@ def load_provider_settings(
     embedding = setting("EMBEDDING_MODEL", "text-embedding-3-small")
     settings = ProviderSettings(mode, openai_key, gemini_key, base, embedding, openai,
                                 tuple(GEMINI_PREFIX + name for name in gemini) if gemini_key else (), default_provider)
-    if (not _OPENAI_MODEL.fullmatch(embedding) or any(name.startswith(GEMINI_PREFIX) or name == "local-excerpts" for name in openai)
+    if (not _OPENAI_MODEL.fullmatch(embedding) or any(name.startswith((GEMINI_PREFIX, "local-")) for name in openai)
         or any(settings.contains_key(value) for value in (*openai, *gemini, embedding, base))):
         raise ConfigurationError("An AI model or endpoint setting is invalid.")
     return settings

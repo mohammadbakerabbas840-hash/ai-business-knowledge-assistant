@@ -97,14 +97,16 @@ def _gemini_request(settings: ProviderSettings, payload: dict, *, stream: bool =
     if model not in settings.gemini_models:
         raise HTTPException(422, "The selected model is unavailable")
     system, user = payload["messages"]
+    generation_config = {"maxOutputTokens": payload["max_completion_tokens"]}
+    if "response_format" in payload:
+        generation_config.update(responseMimeType="application/json", responseJsonSchema=CLAIM_RESPONSE_SCHEMA)
     operation = ":streamGenerateContent?alt=sse" if stream else ":generateContent"
     return (GEMINI_ENDPOINT + model.removeprefix(GEMINI_PREFIX) + operation,
         {"x-goog-api-key": settings.gemini_key},
         {
             "systemInstruction": {"parts": [{"text": system["content"]}]},
             "contents": [{"role": "user", "parts": [{"text": user["content"]}]}],
-            "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": CLAIM_RESPONSE_SCHEMA,
-                                 "maxOutputTokens": payload["max_completion_tokens"]},
+            "generationConfig": generation_config,
         },
     )
 
@@ -120,7 +122,7 @@ def _gemini(settings: ProviderSettings, payload: dict) -> dict:
             raise ValueError
         text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
         if candidate.get("finishReason") not in {None, "STOP"} or not text:
-            text = '{"claims":[]}'
+            text = '{"claims":[]}' if "response_format" in payload else ""
         if settings.contains_key(text):
             raise ValueError
         metadata = result.get("usageMetadata", {})

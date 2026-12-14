@@ -645,6 +645,21 @@ try {
     assert.equal(await evaluate(`Boolean(document.querySelector('.thread .assistant .sources'))`), true);
     assert.equal(await evaluate(`document.querySelector('[aria-label="Provisional answer"]') === null`), true);
     console.log(JSON.stringify({ localStreamingRoute: true, verifiedCitation: true }));
+    await evaluate(`[...document.querySelectorAll('button')].find(el => el.textContent.trim() === 'Sources').click()`);
+    await waitFor(`Boolean(document.querySelector('.sourcePicker[open] input[type="checkbox"]:checked'))`, 'Original source was not selected');
+    await evaluate(`document.querySelector('.sourcePicker[open] input[type="checkbox"]:checked').click()`);
+    await evaluate(`[...document.querySelectorAll('.sourcePicker[open] button')].find(el => el.textContent === 'Done').click()`);
+    await waitFor(`!document.querySelector('.sourcePicker')`, 'Source picker did not close');
+    const regenerate = `[...document.querySelectorAll('.thread button')].find(el => el.textContent === 'Regenerate answer')`;
+    await waitFor(`Boolean(${regenerate} && !(${regenerate}).disabled)`, 'Regeneration did not become available');
+    await evaluate(`(${regenerate}).focus()`);
+    assert.equal(await evaluate(`document.activeElement === (${regenerate})`), true);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await waitFor(`document.querySelectorAll('.thread article.message.assistant').length === 2`, 'Regenerated answer did not render');
+    assert.equal(await evaluate(`document.querySelectorAll('.thread article.message.user').length`), 1);
+    assert.equal(await evaluate(`[...document.querySelectorAll('.thread .assistant')].at(-1)?.querySelector('.sources')?.textContent.includes('25 days')`), true);
+    console.log(JSON.stringify({ keyboardRegeneration: true, originalSourceScopePreserved: true, oneUserMessage: true }));
     await evaluate(`[...document.querySelectorAll('.workspaceNav button')].find(el => el.textContent === 'Search').click()`);
     await waitFor('Boolean(document.querySelector("#workspace-search-input"))', 'Search form missing');
     await evaluate(`(() => {

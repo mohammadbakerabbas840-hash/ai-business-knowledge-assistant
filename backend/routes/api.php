@@ -11,6 +11,7 @@ use App\Http\Controllers\FeedbackController;
 use App\Http\Controllers\KnowledgeBaseController;
 use App\Http\Controllers\OrganizationController;
 use App\Http\Controllers\ReadinessController;
+use App\Http\Controllers\ReleaseController;
 use App\Http\Controllers\ReportController;
 use App\Http\Controllers\WorkspaceInvitationController;
 use App\Http\Controllers\WorkspaceReviewController;
@@ -23,6 +24,7 @@ Route::middleware('throttle:6,1')->group(function () {
     Route::post('/login', [AuthController::class, 'login']);
 });
 Route::get('/readiness', ReadinessController::class)->middleware('throttle:30,1,readiness:');
+Route::get('/release', ReleaseController::class)->middleware('throttle:30,1,release:');
 
 Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
     Route::pattern('document', '[1-9][0-9]{0,17}');

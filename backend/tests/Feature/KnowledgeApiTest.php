@@ -153,6 +153,45 @@ class KnowledgeApiTest extends TestCase
         $this->getJson('/api/readiness')->assertStatus(503)->assertExactJson(['status' => 'unavailable']);
     }
 
+    public function test_readiness_rejects_a_successful_non_health_response_and_incompatible_protocol(): void
+    {
+        Http::fake(['*/ready' => Http::sequence()
+            ->push('<html>Wrong upstream</html>', 200)
+            ->push(['status' => 'ready'], 200, ['X-Knowledge-Protocol' => '99'])
+            ->push(['status' => 'ready'], 200, ['X-Knowledge-Protocol' => '1'])]);
+
+        $this->getJson('/api/readiness')->assertStatus(503)->assertExactJson(['status' => 'unavailable']);
+        $this->getJson('/api/readiness')->assertStatus(503)->assertExactJson(['status' => 'unavailable']);
+        $this->getJson('/api/readiness')->assertOk();
+    }
+
+    public function test_release_detects_protocol_mismatch_and_reports_only_safe_metadata(): void
+    {
+        config(['app.release_revision' => 'aabbccd']);
+        Http::fake(['*/version' => Http::sequence()
+            ->push(['revision' => 'aabbccd', 'protocol' => '1'])
+            ->push(['revision' => 'synthetic-secret', 'protocol' => '2', 'token' => 'synthetic-secret'])]);
+
+        $this->getJson('/api/release')->assertOk()->assertExactJson([
+            'status' => 'compatible',
+            'services' => [
+                'laravel' => ['revision' => 'aabbccd', 'protocol' => '1'],
+                'fastapi' => ['revision' => 'aabbccd', 'protocol' => '1'],
+            ],
+        ]);
+        $this->getJson('/api/release')->assertStatus(503)->assertJsonPath('status', 'incompatible')
+            ->assertJsonPath('services.fastapi.revision', 'unidentified')->assertDontSee('synthetic-secret');
+    }
+
+    public function test_release_does_not_contact_an_ai_origin_containing_credentials_or_a_path(): void
+    {
+        Http::fake();
+        config(['ai.url' => 'https://synthetic-user:synthetic-secret@example.test/service']);
+
+        $this->getJson('/api/release')->assertStatus(503)->assertJsonPath('status', 'unavailable')->assertDontSee('synthetic-secret');
+        Http::assertNothingSent();
+    }
+
     public function test_cross_origin_preflight_has_no_access_control_allow_origin_header(): void
     {
         $response = $this->call('OPTIONS', '/api/chat', server: [
@@ -889,6 +928,164 @@ class KnowledgeApiTest extends TestCase
         } finally {
             $lock->release();
         }
+    }
+
+    public function test_regenerating_completed_answer_uses_saved_scope_and_replays_without_billing_twice(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('regeneration fixture')->plainTextToken);
+        $document = Document::create([
+            'user_id' => $user->id, 'name' => 'Policy.txt', 'path' => 'synthetic-policy', 'status' => 'ready', 'chunks' => 1,
+        ]);
+        Http::fake(['*/chat/stream' => function ($request) use ($document) {
+            $model = $request['model'] ?? 'openai-fixture';
+            $source = ['id' => 1, 'document_id' => (string) $document->id, 'location' => 'Paragraph 1',
+                'excerpt' => $model === 'openai-fixture' ? 'Original evidence.' : 'Fresh evidence.'];
+
+            return Http::response(json_encode(['type' => 'final', 'answer' => 'Grounded answer [1].',
+                'sources' => [$source], 'model' => $model])."\n", 200, ['Content-Type' => 'application/x-ndjson']);
+        }]);
+        $original = $this->postJson('/api/chat/stream', [
+            'question' => 'What does the policy say?', 'document_ids' => [$document->id], 'client_turn_id' => (string) Str::uuid(),
+        ])->assertOk()->streamedContent();
+        $answer = json_decode(last(explode("\n", trim($original))), true, flags: JSON_THROW_ON_ERROR)['answer'];
+        $request = ['conversation_id' => $answer['conversation_id'], 'regenerate_message_id' => $answer['assistant_message_id'],
+            'client_turn_id' => (string) Str::uuid(), 'model' => 'gemini/gemini-fixture'];
+
+        $this->postJson('/api/chat/stream', [...$request, 'document_ids' => []])->assertUnprocessable();
+        $this->postJson('/api/chat/stream', [...$request, 'question' => 'Different question'])->assertUnprocessable();
+        Http::assertSentCount(1);
+
+        $lock = Cache::lock('chat-regeneration:'.$answer['assistant_message_id'], 190);
+        $this->assertTrue($lock->get());
+        try {
+            $this->assertStringContainsString('"status":409', $this->postJson('/api/chat/stream', $request)->assertOk()->streamedContent());
+            Http::assertSentCount(1);
+        } finally {
+            $lock->release();
+        }
+        $first = $this->postJson('/api/chat/stream', $request)->assertOk()->streamedContent();
+        $replay = $this->postJson('/api/chat/stream', $request)->assertOk()->streamedContent();
+        $this->assertStringContainsString('Fresh evidence.', $first);
+        $this->assertStringContainsString('Fresh evidence.', $replay);
+        $this->assertStringNotContainsString('Original evidence.', $first);
+        $this->assertStringContainsString('"status":409', $this->postJson('/api/chat/stream', [
+            ...$request, 'client_turn_id' => (string) Str::uuid(),
+        ])->assertOk()->streamedContent());
+        $this->assertDatabaseCount('messages', 3);
+        $this->assertDatabaseCount('workspace_usage_events', 2);
+        Http::assertSentCount(2);
+        Http::assertSent(fn ($outbound) => $outbound['model'] === 'gemini/gemini-fixture'
+            && $outbound['document_ids'] === [(string) $document->id] && $outbound['question'] === 'What does the policy say?'
+            && $outbound['history'] === []);
+
+        $document->update(['status' => 'failed']);
+        $this->postJson('/api/chat/stream', $request)->assertUnprocessable();
+        Sanctum::actingAs(User::factory()->create());
+        $this->postJson('/api/chat/stream', $request)->assertNotFound();
+        Http::assertSentCount(2);
+    }
+
+    public function test_general_regeneration_excludes_the_answer_being_regenerated_and_preserves_follow_up_history(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('general regeneration fixture')->plainTextToken);
+        $thread = Conversation::create(['user_id' => $user->id, 'title' => 'Regeneration fixture']);
+        foreach ([['user', 'Prior question'], ['assistant', 'Prior answer'], ['user', 'Current question'],
+            ['assistant', 'Superseded answer']] as [$role, $content]) {
+            $thread->messages()->create(['role' => $role, 'content' => $content, 'context_document_ids' => []]);
+        }
+        $target = $thread->messages()->reorder('id', 'desc')->firstOrFail();
+        Http::fake([
+            '*/chat/stream' => Http::response("{\"type\":\"final\",\"answer\":\"New answer\",\"sources\":[],\"model\":\"local-router\"}\n",
+                200, ['Content-Type' => 'application/x-ndjson']),
+            '*/chat' => Http::response(['answer' => 'Follow-up answer', 'sources' => [], 'model' => 'local-router']),
+        ]);
+        $stream = $this->postJson('/api/chat/stream', ['conversation_id' => $thread->id,
+            'regenerate_message_id' => $target->id, 'client_turn_id' => (string) Str::uuid()])->assertOk()->streamedContent();
+        $this->assertStringContainsString('New answer', $stream);
+        Http::assertSent(fn ($outbound) => $outbound['question'] === 'Current question' && $outbound['history'] === [
+            ['role' => 'user', 'content' => 'Prior question'],
+            ['role' => 'assistant', 'content' => 'Prior answer'],
+        ]);
+        $this->postJson('/api/chat', ['conversation_id' => $thread->id, 'question' => 'Follow-up', 'document_ids' => []])->assertOk();
+        Http::assertSent(fn ($outbound) => $outbound['question'] === 'Follow-up' && $outbound['history'] === [
+            ['role' => 'user', 'content' => 'Current question'],
+            ['role' => 'assistant', 'content' => 'New answer'],
+        ]);
+    }
+
+    public function test_regeneration_discards_result_if_workspace_grant_is_revoked_during_generation(): void
+    {
+        $owner = User::factory()->create();
+        $member = User::factory()->create();
+        Sanctum::actingAs($owner);
+        $organization = $this->postJson('/api/organizations', ['name' => 'Regeneration grant fixture'])->assertCreated()->json('id');
+        $this->postJson('/api/organizations/'.$organization.'/members', ['user_id' => $member->id, 'role' => 'member'])
+            ->assertNoContent();
+        $document = Document::create(['user_id' => $owner->id, 'organization_id' => $organization,
+            'name' => 'Restricted policy.txt', 'path' => 'synthetic-policy', 'status' => 'ready', 'restricted' => true]);
+        $grant = ['document_id' => $document->id, 'user_id' => $member->id];
+        DB::table('document_access_grants')->insert($grant);
+        $thread = Conversation::create(['user_id' => $member->id, 'organization_id' => $organization,
+            'title' => 'Scoped answer', 'tracks_access' => true]);
+        DB::table('conversation_documents')->insert(['conversation_id' => $thread->id, 'document_id' => $document->id]);
+        $thread->messages()->create(['role' => 'user', 'content' => 'What is the policy?', 'context_document_ids' => [$document->id]]);
+        $answer = $thread->messages()->create(['role' => 'assistant', 'content' => 'Original answer', 'context_document_ids' => [$document->id]]);
+        app('auth')->forgetGuards();
+        $this->withToken($member->createToken('revoked regeneration fixture')->plainTextToken);
+        Http::fake(['*/chat/stream' => function () use ($grant) {
+            DB::table('document_access_grants')->where($grant)->delete();
+
+            return Http::response("{\"type\":\"final\",\"answer\":\"Restricted result\",\"sources\":[],\"model\":\"local-excerpts\"}\n",
+                200, ['Content-Type' => 'application/x-ndjson']);
+        }]);
+        $request = ['conversation_id' => $thread->id, 'regenerate_message_id' => $answer->id, 'client_turn_id' => (string) Str::uuid()];
+        $scope = ['X-Organization-Id' => $organization];
+        $stream = $this->postJson('/api/chat/stream', $request, $scope)->assertOk()->streamedContent();
+        $this->assertStringContainsString('"status":404', $stream);
+        $this->assertStringNotContainsString('Restricted result', $stream);
+        $this->assertDatabaseCount('messages', 2);
+        $this->postJson('/api/chat/stream', $request, $scope)->assertNotFound();
+        Http::assertSentCount(1);
+    }
+
+    public function test_general_follow_up_only_uses_a_proven_general_turn_from_its_conversation(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('general-history-fixture')->plainTextToken);
+        Http::fake(['*/chat' => Http::response([
+            'answer' => 'A synthetic answer', 'model' => 'openai-fixture', 'sources' => [],
+        ])]);
+        $turn = ['question' => 'Draft a synthetic introduction', 'document_ids' => []];
+        $conversation = $this->postJson('/api/chat', $turn)->assertOk()->json('conversation_id');
+        $thread = Conversation::findOrFail($conversation);
+        $thread->messages()->create(['role' => 'user', 'content' => 'Unclassified historic prompt', 'context_document_ids' => []]);
+        $thread->messages()->create(['role' => 'assistant', 'content' => 'Unclassified historic response']);
+        $this->postJson('/api/chat', [
+            'question' => 'Shorten it', 'document_ids' => [], 'conversation_id' => $conversation,
+        ])->assertOk()->assertJsonPath('sources', []);
+
+        Http::assertSent(fn ($request) => $request['question'] === 'Shorten it' && $request['history'] === [
+            ['role' => 'user', 'content' => 'Draft a synthetic introduction'],
+            ['role' => 'assistant', 'content' => 'A synthetic answer'],
+        ]);
+    }
+
+    public function test_router_model_label_cannot_remove_a_turns_document_scope(): void
+    {
+        $owner = User::factory()->create();
+        Sanctum::actingAs($owner);
+        $org = $this->postJson('/api/organizations', ['name' => 'Model scope fixture'])->assertCreated()->json('id');
+        $document = Document::create([
+            'user_id' => $owner->id, 'organization_id' => $org, 'name' => 'policy.txt',
+            'path' => 'synthetic-policy', 'status' => 'ready', 'chunks' => 1,
+        ]);
+        Http::fake(['*/chat' => Http::response(['answer' => '5', 'model' => 'local-router', 'sources' => []])]);
+        $id = $this->postJson('/api/chat', ['question' => '2 + 3', 'document_ids' => [$document->id]],
+            ['X-Organization-Id' => $org])->assertOk()->json('conversation_id');
+
+        $this->assertDatabaseHas('conversation_documents', ['conversation_id' => $id, 'document_id' => $document->id]);
     }
 
     public function test_stream_switches_models_in_one_conversation_and_summarizes_each_provider(): void

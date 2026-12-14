@@ -21,19 +21,42 @@ class AiService
 
     public const LOCAL_MODEL = 'local-excerpts';
 
-    private function client(): PendingRequest
+    public const PROTOCOL = '1';
+
+    private function client(bool $sendProtocol = true): PendingRequest
     {
-        return Http::baseUrl(config('ai.url'))->acceptJson()
+        $url = config('ai.url');
+        $parts = is_string($url) ? parse_url($url) : false;
+        if (! is_array($parts) || ! in_array($parts['scheme'] ?? '', ['http', 'https'], true)
+            || empty($parts['host']) || ! in_array($parts['path'] ?? '', ['', '/'], true)
+            || array_intersect_key($parts, array_flip(['user', 'pass', 'query', 'fragment'])) !== []
+            || filter_var($url, FILTER_VALIDATE_URL) === false) {
+            throw new RuntimeException('The AI service URL must be an HTTP or HTTPS origin.');
+        }
+
+        return Http::baseUrl(rtrim($url, '/'))->acceptJson()->withoutRedirecting()
             ->withHeaders([
                 'X-Service-Token' => config('ai.token'),
                 'X-Request-Id' => request()->attributes->get('request_id') ?? (string) Str::uuid(),
+                ...($sendProtocol ? ['X-Knowledge-Protocol' => self::PROTOCOL] : []),
             ])
             ->connectTimeout(5)->timeout(300);
     }
 
     public function isReady(): bool
     {
-        return $this->client()->connectTimeout(2)->timeout(5)->get('/ready')->successful();
+        $response = $this->client()->connectTimeout(2)->timeout(4)->get('/ready');
+        $protocol = $response->header('X-Knowledge-Protocol');
+
+        return $response->successful() && $response->json('status') === 'ready'
+            && ($protocol === '' || $protocol === self::PROTOCOL);
+    }
+
+    public function release(): array
+    {
+        $response = $this->client(sendProtocol: false)->connectTimeout(2)->timeout(4)->get('/version');
+
+        return $response->successful() ? $response->json() : [];
     }
 
     /** @param list<string> $documentIds */

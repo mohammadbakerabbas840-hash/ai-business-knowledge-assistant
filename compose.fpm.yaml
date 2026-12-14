@@ -4,6 +4,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile.fpm
     environment:
+      RELEASE_REVISION: ${RELEASE_REVISION:-}
       APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
       APP_ENV: production
       APP_DEBUG: "false"

@@ -225,6 +225,7 @@ export default function Workspace() {
   const [unavailableModel, setUnavailableModel] = useState('');
   const [modelCatalogRevision, setModelCatalogRevision] = useState(0);
   const [pendingQuestion, setPendingQuestion] = useState('');
+  const [pendingRegeneration, setPendingRegeneration] = useState(false);
   const [provisional, setProvisional] = useState<string[]>([]);
   const [chatStage, setChatStage] = useState('retrieving');
   const activeChat = useRef<AbortController | null>(null);
@@ -765,8 +766,9 @@ export default function Workspace() {
     sendQuestion(question.trim());
   }
 
-  function sendQuestion(text: string) {
-    if (!text || chatBlocked || modelChoiceBlocked || requestLock.current) return;
+  function sendQuestion(text: string, regenerateMessageId?: number) {
+    const regenerating = regenerateMessageId !== undefined;
+    if (!text || (regenerating ? conversation === null : chatBlocked) || modelChoiceBlocked || requestLock.current) return;
     followThread.current = true;
     const fromHome = view === 'overview';
     if (fromHome) {
@@ -778,13 +780,15 @@ export default function Workspace() {
     }
     void run('chat', async () => {
       const controller = new AbortController();
-      const turn = { question: text, document_ids: ready, conversation_id: fromHome ? null : conversation,
+      const turn = { ...(regenerating ? { regenerate_message_id: regenerateMessageId } : { question: text, document_ids: ready }),
+        conversation_id: fromHome ? null : conversation,
         ...(selectedModel ? { model: selectedModel } : {}) };
       const signature = JSON.stringify(turn);
       if (retryTurn.current?.signature !== signature) retryTurn.current = { signature, id: crypto.randomUUID() };
       activeChat.current = controller;
       setProvisional([]);
-      setChatStage('retrieving');
+      setChatStage(ready.length ? 'retrieving' : 'generating');
+      setPendingRegeneration(regenerating);
       setPendingQuestion(text);
       try {
         const reply = await requestChatStream<Omit<Message, 'role' | 'content'> & { conversation_id: number; assistant_message_id: number; answer: string }>(
@@ -793,10 +797,14 @@ export default function Workspace() {
             else setChatStage(update.stage);
           });
         setConversation(reply.conversation_id);
-        setMessages(current => [...current, { role: 'user', content: text }, { id: reply.assistant_message_id, role: 'assistant', content: reply.answer, sources: reply.sources, model: reply.model, latency_ms: reply.latency_ms, usage: reply.usage }]);
+        setMessages(current => current.some(message => message.id === reply.assistant_message_id) ? current : [
+          ...current, ...(regenerating ? [] : [{ role: 'user', content: text }]),
+          { id: reply.assistant_message_id, role: 'assistant', content: reply.answer, sources: reply.sources,
+            model: reply.model, latency_ms: reply.latency_ms, usage: reply.usage },
+        ]);
         const topic = text.replace(/\s+/g, ' ').slice(0, 160);
         setTopics(current => [...new Set([...current, topic])].slice(-4));
-        setQuestion('');
+        if (!regenerating) setQuestion('');
         retryTurn.current = null;
         setHistoryReload(value => value + 1);
       } catch (reason) {
@@ -817,10 +825,12 @@ export default function Workspace() {
         }
         const origin = controller.signal.reason === 'user_stop' ? 'user_stop' : 'workspace_changed';
         console.info('knowledge.chat_client_cancelled', { origin });
-        if (origin === 'user_stop') setNotice(t("Generation stopped. You can send the question again."));
+        if (origin === 'user_stop') setNotice(regenerating ? t('Generation stopped. You can regenerate again.')
+          : t("Generation stopped. You can send the question again."));
       } finally {
         activeChat.current = null;
         setPendingQuestion('');
+        setPendingRegeneration(false);
         setProvisional([]);
       }
     });
@@ -891,7 +901,12 @@ export default function Workspace() {
     }),
   ];
   const composeQuestion = <ChatComposer question={question} input={composer} attachButton={attachButton} busy={!!busy || libraryLoading}
-    streaming={busy === 'chat'} blocked={chatBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.') : undefined}
+    streaming={busy === 'chat'} blocked={chatBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.')
+      : chatBlocked ? undefined
+      : selected.length > 0 ? t('Document mode. Answers use the selected sources.')
+      : catalog.length > 0 && selectableModels.every(option => modelProvider(option.id) === 'local')
+        ? t('General writing and questions require an available AI model. Select a document to use Local excerpts.')
+        : t('General mode. No workspace documents are used.')}
     attachments={attachments} canUpload={mayManage} t={t}
     models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel,
       onRetry: catalogUnavailable ? () => { setModels(null); setModelCatalogRevision(revision => revision + 1); } : undefined }}
@@ -1375,13 +1390,11 @@ export default function Workspace() {
             try { await navigator.clipboard.writeText(message.content); setCopiedTurn(index); setNotice(t("Response copied.")); }
             catch { setError(t("The clipboard is unavailable in this browser.")); }
           }}>{copiedTurn === index ? <><span aria-hidden="true">✓ </span>{t("Copied")}</> : t("Copy response")}</button>}
-          {message.role === 'assistant' && index === messages.length - 1 && messages[index - 1]?.role === 'user'
-            && <button type="button" disabled={!!busy || chatBlocked || modelChoiceBlocked} onClick={() => {
-              retryTurn.current = null;
-              const previous = messages[index - 1].content;
-              setQuestion(previous);
-              sendQuestion(previous);
-            }}>{t("Regenerate with selected sources")}</button>}
+          {message.role === 'assistant' && message.id !== undefined && index === messages.length - 1
+            && <button type="button" disabled={!!busy || modelChoiceBlocked} onClick={() => {
+              const previous = messages.slice(0, index).reverse().find(item => item.role === 'user');
+              if (previous) sendQuestion(previous.content, message.id);
+            }}>{t("Regenerate answer")}</button>}
           {message.role === 'user' && <button type="button" disabled={!!busy} onClick={() => {
             setQuestion(message.content); composer.current?.focus();
           }}>{t("Reuse question")}</button>}
@@ -1409,7 +1422,7 @@ export default function Workspace() {
               <button type="button" disabled={!!busy} onClick={() => startPrompt('Extract the key facts from the selected documents.')}>{t('Extract key information')}</button>
             </div>}
         </article>)}
-        {pendingQuestion && <article className="message user"><strong>{t("You")}</strong><p dir="auto">{pendingQuestion}</p></article>}
+        {pendingQuestion && !pendingRegeneration && <article className="message user"><strong>{t("You")}</strong><p dir="auto">{pendingQuestion}</p></article>}
       {pendingQuestion && <section className="message assistant provisionalAnswer" aria-label={t("Provisional answer")}>
         <p role="status" className="activityLabel">{chatStage === 'verifying' ? (t("Verifying the answer and its sources…"))
           : chatStage === 'generating' ? (t("Generating a provisional answer…")) : (t("Finding authorized evidence…"))}</p>
