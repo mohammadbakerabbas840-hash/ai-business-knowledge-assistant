@@ -30,7 +30,7 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
   blocked: boolean; hint?: string; attachments: ChatAttachment[]; canUpload: boolean; t: Translate;
   models: ComposerModels;
   onChange: (value: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  onUpload: (files: File[]) => void; onSources: () => void; onStop: () => void;
+  onUpload: (files: File[]) => void; onSources: (opener: HTMLButtonElement) => void; onStop: () => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const { number } = useFeatureCopy();
@@ -87,7 +87,7 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
           if (files.length) onUpload(files);
         }} /><button type="button" ref={attachButton} disabled={busy} title={t('Choose or drop documents')} onClick={() => picker.current?.click()}>
           <span className="navIcon" aria-hidden="true" data-icon="↥" />{t('Attach documents')}</button></>}
-        <button type="button" disabled={busy} onClick={onSources}><span className="navIcon" aria-hidden="true" data-icon="▤" />{t('Sources')}</button>
+        <button type="button" disabled={busy} onClick={event => onSources(event.currentTarget)}><span className="navIcon" aria-hidden="true" data-icon="▤" />{t('Sources')}</button>
       </div>
       <div className="composerSubmit">
         <label className="composerModel">
@@ -120,7 +120,8 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
 
 export type PickerDocument = { id: number; name: string; folder?: string | null; knowledge_base_id?: number | null };
 
-export function SourcePicker({ documents, bases, selected, loading, label, canSelect, onSelect, close, t, number }: {
+export function SourcePicker({ opener, documents, bases, selected, loading, label, canSelect, onSelect, close, t, number }: {
+  opener: HTMLButtonElement;
   documents: PickerDocument[]; bases: { id: number; name: string }[]; selected: number[]; loading: boolean;
   label: (id: number) => string; canSelect: (id: number) => boolean; onSelect: (id: number, checked: boolean) => void;
   close: () => void; t: Translate; number: Intl.NumberFormat;
@@ -132,22 +133,24 @@ export function SourcePicker({ documents, bases, selected, loading, label, canSe
   const [folder, setFolder] = useState('');
   useEffect(() => {
     const element = dialog.current;
-    const opener = window.document.activeElement;
     element?.showModal();
     searchInput.current?.focus();
-    return () => {
-      element?.close();
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
-    };
+    return () => element?.close();
   }, []);
+
+  function dismiss() {
+    dialog.current?.close();
+    if (opener.isConnected) opener.focus();
+    close();
+  }
   const inBase = documents.filter(item => !base || String(item.knowledge_base_id) === base);
   const folders = [...new Set(inBase.flatMap(item => item.folder ? [item.folder] : []))].sort();
   const visible = inBase.filter(item => (!folder || item.folder === folder) && item.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
 
   return <dialog ref={dialog} className="sourcePicker" aria-labelledby="chat-sources-title"
-    onCancel={event => { event.preventDefault(); close(); }}>
+    onCancel={event => { event.preventDefault(); dismiss(); }}>
     <header><div><h2 id="chat-sources-title">{t('Choose sources')}</h2><p>{t('Select ready documents for this question.')}</p></div>
-      <button type="button" onClick={close}>{t('Close')}</button></header>
+      <button type="button" onClick={dismiss}>{t('Close')}</button></header>
     <div className="sourceFilters">
       <label>{t('Find documents')}<input ref={searchInput} type="search" dir="auto" value={search} onChange={event => setSearch(event.target.value)} /></label>
       {bases.length > 0 && <label>{t('Knowledge base')}<select value={base} onChange={event => { setBase(event.target.value); setFolder(''); }}>
@@ -166,6 +169,6 @@ export function SourcePicker({ documents, bases, selected, loading, label, canSe
         <bdi>{item.name}</bdi><small>{label(item.id)}</small></label>
     </li>)}</ul>
     <footer><span>{number.format(selected.length)} {t('selected')}</span>
-      <button className="primary" type="button" onClick={close}>{t('Done')}</button></footer>
+      <button className="primary" type="button" onClick={dismiss}>{t('Done')}</button></footer>
   </dialog>;
 }

@@ -187,7 +187,7 @@ export default function Workspace() {
   const [canJump, setCanJump] = useState(false);
   const [copiedTurn, setCopiedTurn] = useState<number | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(true);
-  const [showChatLibrary, setShowChatLibrary] = useState(false);
+  const [sourcePickerOpener, setSourcePickerOpener] = useState<HTMLButtonElement | null>(null);
   const [chatUploads, setChatUploads] = useState<PendingUpload[]>([]);
   const [onboardingDismissed, setOnboardingDismissed] = useState(true);
   const [documentSearch, setDocumentSearch] = useState('');
@@ -281,7 +281,7 @@ export default function Workspace() {
     setRecentReports([]);
     setReportDraft(null);
     setView('overview');
-    setShowChatLibrary(false);
+    setSourcePickerOpener(null);
     setChatUploads([]);
     setDocumentSearch('');
     setDocumentStatus('');
@@ -910,7 +910,7 @@ export default function Workspace() {
     attachments={attachments} canUpload={mayManage} t={t}
     models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel,
       onRetry: catalogUnavailable ? () => { setModels(null); setModelCatalogRevision(revision => revision + 1); } : undefined }}
-    onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={() => setShowChatLibrary(true)}
+    onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={setSourcePickerOpener}
     onStop={() => activeChat.current?.abort('user_stop')} />;
   const startPrompt = (prompt: FeatureCopyKey) => {
     setQuestion(t(prompt));
@@ -1257,7 +1257,7 @@ export default function Workspace() {
         request={requestReview} />}
       </section>}
       {view === 'comparison' && <div className="comparisonToolbar">
-        <button type="button" disabled={!!busy} onClick={() => setShowChatLibrary(true)}>{t("Select documents")}</button>
+        <button type="button" disabled={!!busy} onClick={event => setSourcePickerOpener(event.currentTarget)}>{t("Select documents")}</button>
         <button type="button" disabled={!!busy || ready.length < 2 || ready.length > 5}
           onClick={() => void run('compare', async () => setComparison(await requestComparison(ready.map(String))))}>
           {busy === 'compare' ? (t("Comparing…")) : (t("Compare selected documents"))}
@@ -1313,7 +1313,7 @@ export default function Workspace() {
           const candidates = await allPages<object>('/feedback/evaluation-candidates', token, organization);
           downloadJson('evaluation-candidates.json', { candidates });
         })} />}
-      {view === 'reports' && <div className="comparisonToolbar"><button type="button" disabled={!!busy} onClick={() => setShowChatLibrary(true)}>{t("Select report sources")}</button></div>}
+      {view === 'reports' && <div className="comparisonToolbar"><button type="button" disabled={!!busy} onClick={event => setSourcePickerOpener(event.currentTarget)}>{t("Select report sources")}</button></div>}
       {view === 'reports' && reports && <BusinessReports reports={reports} draft={reportDraft} busy={!!busy}
         selected={hasArchivedSelection || hasUnavailableSelection ? 0 : ready.length}
         onClose={() => { setReportDraft(null); navigate('overview'); }}
@@ -1611,14 +1611,14 @@ export default function Workspace() {
       });
     }} />
     </main>
-    {showChatLibrary && <SourcePicker documents={documents.filter(item => !item.superseded_at).sort((a, b) => b.id - a.id)} bases={bases}
+    {sourcePickerOpener && <SourcePicker opener={sourcePickerOpener} documents={documents.filter(item => !item.superseded_at).sort((a, b) => b.id - a.id)} bases={bases}
       selected={selected} loading={libraryLoading} number={numeric}
       label={id => {
         const doc = documents.find(item => item.id === id);
         return !doc || (doc.status === 'ready' && !isUsableSource(doc)) ? t('Unavailable') : documentStatusLabel[doc.status];
       }} canSelect={id => selected.length + chatUploads.length < 20 && documents.some(item => item.id === id && isUsableSource(item))}
       onSelect={(id, value) => { if (value) setSelected(ids => ids.includes(id) ? ids : [...ids, id]); else removeSource(id); }}
-      close={() => setShowChatLibrary(false)} t={t} />}
+      close={() => setSourcePickerOpener(null)} t={t} />}
     {paletteOpen && <CommandPalette actions={paletteActions} close={() => setPaletteOpen(false)} />}
     {previewTarget && <DocumentPreview target={previewTarget} load={loadPreview} close={() => setPreviewTarget(null)} locale={locale}
       downloads={downloadStates} download={downloadOriginal} />}

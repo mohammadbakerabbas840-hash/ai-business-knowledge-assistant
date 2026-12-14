@@ -856,6 +856,20 @@ try {
       const { data } = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
       await writeFile(join(composerStage, name + '.png'), Buffer.from(data, 'base64'));
     };
+    const press = async (key, code, windowsVirtualKeyCode, text) => {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode, text });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+    };
+    const pointerClick = async expression => {
+      const point = await evaluate(`(() => {
+        const button = ${expression};
+        button.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const rect = button.getBoundingClientRect();
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      })()`);
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+    };
     await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     await click('Home');
     await waitFor(`Boolean(document.querySelector('.homeHero .knowledgeComposer'))`, 'Home composer is missing');
@@ -864,6 +878,28 @@ try {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await waitFor(`!document.querySelector('.sourcePicker[open]') && document.activeElement?.textContent.includes('Sources')`, 'Source picker did not restore focus');
+    const openSourcesWithFocusElsewhere = () => evaluate(`(() => {
+      document.querySelector('.homeHero .knowledgeComposer textarea').focus();
+      window.sourcePickerTrigger = [...document.querySelectorAll('.homeHero .knowledgeComposer button')]
+        .find(button => button.textContent.trim() === 'Sources');
+      if (document.activeElement === window.sourcePickerTrigger) throw new Error('Expected focus outside the invoking button');
+      window.sourcePickerTrigger.click();
+    })()`);
+    await openSourcesWithFocusElsewhere();
+    await waitFor(`document.activeElement?.type === 'search' && Boolean(document.querySelector('.sourcePicker[open]'))`, 'Source picker did not focus search after programmatic activation');
+    await press('Escape', 'Escape', 27);
+    await waitFor(`!document.querySelector('.sourcePicker[open]') && document.activeElement === window.sourcePickerTrigger`, 'Escape did not restore focus to the invoking Sources button');
+    await openSourcesWithFocusElsewhere();
+    const firstSource = `document.querySelector('.sourcePicker[open] .sourceChoices input[type="checkbox"]')`;
+    await waitFor(`Boolean(${firstSource})`, 'Source picker did not show the indexed fixture');
+    const selectedBefore = await evaluate(`(${firstSource}).focus(); (${firstSource}).checked`);
+    await press(' ', 'Space', 32, ' ');
+    await waitFor(`(${firstSource}).checked === ${!selectedBefore}`, 'Space did not toggle the source');
+    await press(' ', 'Space', 32, ' ');
+    await waitFor(`(${firstSource}).checked === ${selectedBefore}`, 'Space did not restore the original selection');
+    await evaluate(`document.querySelector('.sourcePicker[open] footer button').focus()`);
+    await press('Enter', 'Enter', 13, '\r');
+    await waitFor(`!document.querySelector('.sourcePicker[open]') && document.activeElement === window.sourcePickerTrigger`, 'Done did not restore focus to the invoking Sources button');
     await drop([['invalid.exe', 'unsupported']]);
     await waitFor(`document.querySelector('[role="alert"]')?.textContent.includes('supported document format')`, 'Unsupported upload was not rejected');
     await send('Page.setInterceptFileChooserDialog', { enabled: true });
@@ -928,10 +964,18 @@ try {
     await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await evaluate(`document.querySelector('button[aria-controls="workspace-sidebar"][aria-expanded="true"]')?.click()`);
     assert.equal(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
+    await evaluate(`window.sourcePickerTrigger = [...document.querySelectorAll('.view-chat .knowledgeComposer button')]
+      .find(button => button.textContent.trim() === 'المصادر'); true`);
+    await pointerClick('window.sourcePickerTrigger');
+    await waitFor(`document.activeElement?.type === 'search' && Boolean(document.querySelector('.sourcePicker[open]'))`, 'Arabic mobile source picker did not focus search');
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector('.sourcePicker')).direction`), 'rtl');
+    await pointerClick(`document.querySelector('.sourcePicker[open] header button')`);
+    await waitFor(`!document.querySelector('.sourcePicker[open]') && document.activeElement === window.sourcePickerTrigger`, 'Arabic mobile Close did not restore focus');
     await screen('assistant-arabic-mobile');
     console.log(JSON.stringify({ homeComposer: true, filePicker: true, multiFileDrop: true, automaticSourceSelection: true,
       failedFileRetry: true, removingAttachmentKeptDocument: true, keyboardSubmit: true, stopAndRetry: true, inlineCitationPreview: true,
-      documentComparison: true, businessReportDraft: true, rtlDarkMobile: true }));
+      documentComparison: true, businessReportDraft: true, rtlDarkMobile: true, sourcePickerEscapeFocus: true,
+      sourcePickerKeyboardSelection: true, sourcePickerArabicMobilePointerFocus: true }));
   }
   if (verifyStreamFaults) {
     await evaluate(`(() => {
