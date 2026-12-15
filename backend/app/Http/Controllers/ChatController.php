@@ -5,7 +5,6 @@ namespace App\Http\Controllers;
 use App\Models\Conversation;
 use App\Models\Document;
 use App\Models\Message;
-use App\Models\Organization;
 use App\Services\AiService;
 use App\Services\Workspace;
 use App\Services\WorkspaceUsage;
@@ -157,12 +156,16 @@ class ChatController extends Controller
     public function store(Request $request, AiService $ai, WorkspaceUsage $usage): JsonResponse
     {
         [$workspace, $data, $conversation, $generations, $history] = $this->prepare($request, false);
+        $initialPolicy = $ai->providerPolicy($workspace->indexOwner());
         $usage->reserve($workspace);
         $start = hrtime(true);
         try {
             $answer = $ai->chat($workspace->indexOwner(), $data['document_ids'], $data['question'], $data['model'] ?? null, $history);
         } catch (RequestException $error) {
             $usage->record($workspace, $this->elapsed($start), null);
+            if ($error->response->status() === 429 && $error->response->header('X-Provider-Error') === 'provider_budget_exceeded') {
+                return response()->json(['message' => __('The workspace reached its external AI budget.')], 429);
+            }
             if ($error->response->status() === 403) {
                 return response()->json(['message' => __('This workspace has not enabled provider processing.')], 403);
             }
@@ -180,6 +183,7 @@ class ChatController extends Controller
         $usage->record($workspace, $latency, $answer);
         Log::info('knowledge.answer_received', ['latency_ms' => $latency, 'document_count' => count($generations)]);
         $answer['latency_ms'] = $latency;
+        abort_unless($initialPolicy === $ai->providerPolicy($workspace->indexOwner()), 409);
 
         return response()->json($this->saveTurn($workspace, $data, $conversation, $answer, $generations));
     }
@@ -192,8 +196,7 @@ class ChatController extends Controller
             ...($target === null ? [] : [$generations]),
         ], JSON_THROW_ON_ERROR));
         $credential = $request->user()->currentAccessToken();
-        $policy = fn () => $workspace->organizationId === null ? null
-            : Organization::query()->find($workspace->organizationId, ['allows_provider_processing', 'provider_model'])?->getAttributes();
+        $policy = fn () => $ai->providerPolicy($workspace->indexOwner());
         $initialPolicy = $policy();
         $requestId = $request->attributes->get('request_id');
         $authorize = function () use ($workspace, $data, $conversation, $credential, $policy, $initialPolicy, $generations): void {
@@ -402,6 +405,7 @@ class ChatController extends Controller
                 ...($key === null ? [] : ['client_turn_key' => $key]),
             ]);
             $answer['assistant_message_id'] = $message->id;
+            $conversation->preferred_model = $data['model'] ?? null;
             $conversation->touch();
 
             return $conversation;

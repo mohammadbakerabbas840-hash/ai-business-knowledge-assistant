@@ -10,6 +10,8 @@ const providerErrors = {
   provider_connection: 'The selected provider could not be reached. Try again.',
   document_index_missing: 'A selected document needs reindexing. Open Documents and retry indexing, or ask a workspace manager.',
   index_unavailable: 'The document index is temporarily unavailable. Try again later.',
+  provider_budget_exceeded: 'The workspace reached its external AI budget.',
+  provider_budget_configuration: 'The external AI budget could not be verified. Try again later.',
 } as const;
 
 function streamError(status: number, code?: unknown, retryAfter?: string | null, requestId?: string | null) {

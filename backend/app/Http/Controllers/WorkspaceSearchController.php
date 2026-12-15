@@ -42,6 +42,8 @@ class WorkspaceSearchController extends Controller
                         'query' => $data['query'], 'mode' => $data['mode'], 'page' => $data['page'] ?? 1,
                     ]);
                 } catch (RequestException $error) {
+                    abort_if($error->response->status() === 429 && $error->response->header('X-Provider-Error') === 'provider_budget_exceeded',
+                        429, __('The workspace reached its external AI budget.'));
                     abort_if($error->response->status() === 403, 403, __('This workspace has not enabled provider processing.'));
                     abort_if($error->response->status() === 422, 422, __('Narrow the search filters or check the current embedding mode.'));
                     abort(503);

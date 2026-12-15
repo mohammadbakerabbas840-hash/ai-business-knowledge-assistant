@@ -11,7 +11,7 @@ import main
 def index(generation, content):
     data = content.encode()
     return main.index_document("1", "2", generation, "policy.txt", data, hashlib.sha256(data).hexdigest(),
-                               f"test-generation-{generation}", time.monotonic())
+                               f'["test", "{generation}"]', time.monotonic())
 
 
 def blocked_worker(channel):
@@ -48,7 +48,8 @@ def test_index_claim_is_fenced_across_separate_processes(monkeypatch, tmp_path, 
             index(1, "Should not be parsed")
         db = main.database()
         try:
-            assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
+            assert [row[0] for row in db.execute("SELECT content FROM chunks")] == ["Previous policy"]
+            assert db.execute(f"SELECT COUNT(*) FROM chunks WHERE {main.PUBLISHED_CHUNK}").fetchone()[0] == 0
             if change == "terminate":
                 worker.terminate()
                 worker.join(10)

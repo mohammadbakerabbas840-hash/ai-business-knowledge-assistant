@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\BusinessReport;
 use App\Models\Document;
 use App\Models\Organization;
+use App\Models\User;
 use Generator;
 use GuzzleHttp\Psr7\Exception\TimeoutException;
 use GuzzleHttp\Psr7\Utils;
@@ -85,13 +86,20 @@ class AiService
         return $content;
     }
 
-    public function ingest(Document $document): array
+    public function ingest(Document $document, bool $hasRequestActor = false): array
     {
         $stream = app(DocumentStorage::class)->verifiedRead($document);
         try {
             $owner = Workspace::indexNamespace($document->user_id, $document->organization_id);
+            $policy = $this->providerPolicy($owner);
+            if (! $hasRequestActor) {
+                $policy['X-Allow-Provider'] = 'false';
+                if (isset($policy['X-Personal-Provider-Consent'])) {
+                    $policy['X-Personal-Provider-Consent'] = 'false';
+                }
+            }
 
-            return $this->client()->withHeaders($this->providerPolicy($owner))->attach('file', $stream, $document->name)
+            return $this->client()->withHeaders($policy)->attach('file', $stream, $document->name)
                 ->post('/documents', [
                     'owner_id' => $owner, 'document_id' => (string) $document->id,
                     'generation' => (string) $document->index_generation,
@@ -120,16 +128,24 @@ class AiService
         }
     }
 
-    private function providerPolicy(string $owner): array
+    public function providerPolicy(string $owner): array
     {
-        if (! str_starts_with($owner, 'org-')) {
-            return ['X-Allow-Provider' => 'true'];
-        }
-
-        $policy = Organization::query()->find(substr($owner, 4), ['allows_provider_processing', 'provider_model']);
+        $organization = str_starts_with($owner, 'org-');
+        $policy = $organization
+            ? Organization::query()->find(substr($owner, 4), ['allows_provider_processing', 'provider_model', 'provider_daily_budget_microusd', 'provider_allowed_models'])
+            : User::query()->find($owner, ['allows_provider_processing', 'provider_daily_budget_microusd']);
         $headers = ['X-Allow-Provider' => $policy?->allows_provider_processing ? 'true' : 'false'];
-        if ($policy?->provider_model !== null) {
+        if (! $organization) {
+            $headers['X-Personal-Provider-Consent'] = $headers['X-Allow-Provider'];
+        }
+        if ($organization && $policy?->provider_model !== null) {
             $headers['X-Required-Model'] = $policy->provider_model;
+        }
+        if ($organization && $policy?->provider_allowed_models) {
+            $headers['X-Allowed-Models'] = implode(',', $policy->provider_allowed_models);
+        }
+        if ($policy?->provider_daily_budget_microusd !== null) {
+            $headers['X-Provider-Daily-Budget'] = (string) $policy->provider_daily_budget_microusd;
         }
 
         return $headers;
@@ -325,6 +341,11 @@ class AiService
                         }
                         if ($status === 503 && $code === 'index_unavailable') {
                             yield ['type' => 'error', 'status' => 503, 'code' => $code];
+
+                            return;
+                        }
+                        if (in_array([$status, $code], [[429, 'provider_budget_exceeded'], [503, 'provider_budget_configuration']], true)) {
+                            yield ['type' => 'error', 'status' => $status, 'code' => $code];
 
                             return;
                         }

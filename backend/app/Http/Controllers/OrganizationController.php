@@ -26,7 +26,8 @@ class OrganizationController extends Controller
             ->where('organization_members.user_id', $request->user()->id)
             ->orderBy('organizations.name')->orderBy('organizations.id')
             ->get(['organizations.id', 'organizations.name', 'organizations.daily_chat_limit',
-                'organizations.allows_provider_processing', 'organizations.provider_model', 'organization_members.role']));
+                'organizations.allows_provider_processing', 'organizations.provider_model',
+                'organizations.provider_daily_budget_microusd', 'organizations.provider_allowed_models', 'organization_members.role']));
     }
 
     public function store(Request $request): JsonResponse
@@ -67,19 +68,28 @@ class OrganizationController extends Controller
         $data = $request->validate([
             'allows_provider_processing' => ['required', 'boolean'],
             'provider_model' => ['sometimes', 'nullable', 'string', 'max:100', 'regex:/^[A-Za-z0-9][A-Za-z0-9_.:+\/-]*$/D'],
+            'provider_daily_budget_microusd' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:1000000000'],
+            'provider_allowed_models' => ['sometimes', 'nullable', 'array', 'list', 'max:16'],
+            'provider_allowed_models.*' => ['required', 'distinct', 'string', 'max:100', 'regex:/^[A-Za-z0-9][A-Za-z0-9_.:+\/-]*$/D'],
         ]);
-        $model = $data['provider_model'] ?? null;
-        if ($model !== null && $model !== $workspace->provider_model) {
+        $model = array_key_exists('provider_model', $data) ? $data['provider_model'] : $workspace->provider_model;
+        $allowed = array_key_exists('provider_allowed_models', $data) ? ($data['provider_allowed_models'] ?: null) : $workspace->provider_allowed_models;
+        if (array_key_exists('provider_allowed_models', $data)) {
+            $data['provider_allowed_models'] = $allowed;
+        }
+        abort_if($model !== null && $allowed !== null && ! in_array($model, $allowed, true), 422, 'Choose a configured provider model.');
+        $added = array_diff(array_filter([$model, ...($allowed ?? [])]), array_filter([$workspace->provider_model, ...($workspace->provider_allowed_models ?? [])]));
+        if ($added !== []) {
             try {
                 $models = array_column($ai->models(), 'id');
             } catch (ConnectionException|RequestException) {
                 abort(503);
             }
-            abort_unless($model !== AiService::LOCAL_MODEL && in_array($model, $models, true), 422, 'Choose a configured provider model.');
+            abort_if(in_array(AiService::LOCAL_MODEL, $added, true) || array_diff($added, $models) !== [], 422, 'Choose a configured provider model.');
         }
         $workspace->update($data);
 
-        return response()->json($workspace->only(['allows_provider_processing', 'provider_model']));
+        return response()->json($workspace->only(['allows_provider_processing', 'provider_model', 'provider_daily_budget_microusd', 'provider_allowed_models']));
     }
 
     public function saveMember(Request $request, string $organization): Response

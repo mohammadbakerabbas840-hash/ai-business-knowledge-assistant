@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager, suppress
 from contextvars import ContextVar
 from uuid import UUID, uuid4
@@ -63,6 +64,23 @@ logger = logging.getLogger("uvicorn.error")
 request_id = ContextVar("request_id", default="")
 INDEX_LEASE_SECONDS = 330
 RELEASE_PROTOCOL = "1"
+personal_provider_consent = ContextVar("personal_provider_consent", default=False)
+provider_budget_header = ContextVar("provider_budget_header", default=None)
+allowed_models_header = ContextVar("allowed_models_header", default=None)
+provider_owner = ContextVar("provider_owner", default=None)
+PROVIDER_RATES = {
+    "text-embedding-3-small": (20_000, 0),
+    "gpt-4.1-mini": (400_000, 1_600_000),
+    "gpt-6-luna": (100_000, 500_000),
+    "gemini/gemini-3.1-flash-lite": (250_000, 1_500_000),
+    "gemini/gemini-3.5-flash-lite": (300_000, 2_500_000),
+}
+GENERATION_SUFFIX = """('"' || CAST(g.generation AS TEXT) || '"]')"""
+PUBLISHED_GENERATION = f"""(g.generation=0 OR
+    substr(i.signature, length(i.signature)-length({GENERATION_SUFFIX})+1)={GENERATION_SUFFIX})"""
+PUBLISHED_CHUNK = f"""EXISTS (
+    SELECT 1 FROM indexed_documents i JOIN index_generations g USING(owner, document)
+    WHERE i.owner=chunks.owner AND i.document=chunks.document AND {PUBLISHED_GENERATION})"""
 
 
 def stage_elapsed(stage, started):
@@ -93,6 +111,9 @@ async def correlate(request: Request, call_next):
     provider_reset = correlation.set(identifier)
     transport_reset = transport.set(getattr(request.app.state, "provider_transport", None))
     pool_reset = request_index_pool.set(getattr(request.app.state, "index_pool", None))
+    consent_reset = personal_provider_consent.set(request.headers.get("X-Personal-Provider-Consent") == "true")
+    budget_reset = provider_budget_header.set(request.headers.get("X-Provider-Daily-Budget"))
+    allowed_models_reset = allowed_models_header.set(request.headers.get("X-Allowed-Models"))
     started = time.monotonic()
     try:
         response = await call_next(request)
@@ -102,6 +123,9 @@ async def correlate(request: Request, call_next):
                     identifier, route, response.status_code, (time.monotonic() - started) * 1000)
         return response
     finally:
+        allowed_models_header.reset(allowed_models_reset)
+        provider_budget_header.reset(budget_reset)
+        personal_provider_consent.reset(consent_reset)
         request_index_pool.reset(pool_reset)
         transport.reset(transport_reset)
         correlation.reset(provider_reset)
@@ -134,6 +158,9 @@ def database(*, acquisition_timeout: float | None = None):
     db.row_factory = sqlite3.Row
     db.execute("CREATE TABLE IF NOT EXISTS chunks (owner TEXT, document TEXT, position INTEGER, source TEXT, content TEXT, vector TEXT, model TEXT, PRIMARY KEY(owner,document,position))")
     db.execute("CREATE TABLE IF NOT EXISTS deleted_documents (owner TEXT, document TEXT, PRIMARY KEY(owner,document))")
+    db.execute("""CREATE TABLE IF NOT EXISTS provider_daily_reservations (
+        owner TEXT, day TEXT, reserved INTEGER NOT NULL, PRIMARY KEY(owner,day)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS indexed_documents (
         owner TEXT, document TEXT, digest TEXT, signature TEXT, chunks INTEGER,
         PRIMARY KEY(owner,document)
@@ -149,7 +176,44 @@ def database(*, acquisition_timeout: float | None = None):
     return db
 
 
+def reserve_provider(path, payload):
+    limits = [raw for raw in (os.getenv("AI_PROVIDER_DAILY_MICRO_USD"), provider_budget_header.get()) if raw is not None and raw != ""]
+    if not limits:
+        return
+    try:
+        if any(not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) > 1_000_000_000 for raw in limits):
+            raise ValueError
+        limit = min(map(int, limits))
+        rates = json.loads(os.getenv("AI_PROVIDER_RATES") or "{}")
+        input_rate, output_rate = rates.get(payload["model"], PROVIDER_RATES.get(payload["model"]))
+        if any(type(rate) is not int or not 0 <= rate <= 1_000_000_000 for rate in (input_rate, output_rate)):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ProviderError("provider_budget_configuration", 503) from None
+    owner = provider_owner.get()
+    if owner is None:
+        raise ProviderError("provider_budget_configuration", 503)
+    input_bound = len(json.dumps(payload, ensure_ascii=False).encode()) + 512
+    output_bound = payload.get("max_completion_tokens", 0)
+    attempts = 2 if path == "embeddings" else 1
+    amount = max(1, (attempts * (input_bound * input_rate + output_bound * output_rate) + 999_999) // 1_000_000)
+    if amount > limit:
+        raise ProviderError("provider_budget_exceeded", 429)
+    db = database()
+    try:
+        with db:
+            result = db.execute("""INSERT INTO provider_daily_reservations (owner, day, reserved) VALUES (?, ?, ?)
+                                  ON CONFLICT(owner, day) DO UPDATE SET reserved=provider_daily_reservations.reserved+excluded.reserved
+                                  WHERE provider_daily_reservations.reserved+excluded.reserved <= ?""",
+                                (owner, datetime.now(timezone.utc).date().isoformat(), amount, limit))
+            if result.rowcount != 1:
+                raise ProviderError("provider_budget_exceeded", 429)
+    finally:
+        db.close()
+
+
 def provider(path, payload):
+    reserve_provider(path, payload)
     return call_provider(provider_settings(), path, payload)
 
 
@@ -173,8 +237,11 @@ def local_index():
 
 
 def require_provider_permission(owner_id: str, allowed: bool) -> None:
-    if not local_index() and owner_id.startswith("org-") and not allowed:
-        raise HTTPException(403, "Organization has not enabled provider processing")
+    if not local_index():
+        consent = allowed if owner_id.startswith("org-") else personal_provider_consent.get()
+        if not consent:
+            raise HTTPException(403, "This workspace has not enabled provider processing")
+        provider_owner.set(owner_id)
 
 
 def embedding_model():
@@ -221,6 +288,8 @@ def ready(response: Response):
                     db.execute("SELECT token FROM index_leases LIMIT 0")
                     db.execute("SELECT digest FROM indexed_documents LIMIT 0")
                     db.execute("SELECT document FROM deleted_documents LIMIT 0")
+                    if not local_index():
+                        db.execute("UPDATE provider_daily_reservations SET reserved=reserved WHERE FALSE")
             else:
                 db.execute("PRAGMA busy_timeout=1000")
                 db.execute("BEGIN IMMEDIATE")
@@ -326,11 +395,7 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
     try:
         with db:
             index_write(db, *scope)
-            previous = db.execute("SELECT generation FROM index_generations WHERE owner=? AND document=?", scope).fetchone()
             claim_index_generation(db, owner_id, document_id, generation)
-            if previous is not None and previous["generation"] < generation:
-                db.execute("DELETE FROM chunks WHERE owner=? AND document=?", scope)
-                db.execute("DELETE FROM indexed_documents WHERE owner=? AND document=?", scope)
             existing = db.execute("SELECT chunks FROM indexed_documents WHERE owner=? AND document=? AND digest=? AND signature=?",
                                   (*scope, digest, signature)).fetchone()
             if existing and cached_index_valid(db, owner_id, document_id, existing["chunks"]):
@@ -381,8 +446,9 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
             try:
                 batch = embed([text for _, text in chunks[start:start + 32]])
             except HTTPException as error:
+                code = error.code if isinstance(error, ProviderError) else "embedding_failed"
                 raise HTTPException(error.status_code, "Document embedding failed",
-                                    headers={"X-Index-Error": "embedding_failed"}) from None
+                                    headers={"X-Index-Error": code}) from None
             if vectors and len(vectors[0]) != len(batch[0]):
                 raise HTTPException(502, "Embedding dimensions changed during indexing",
                                     headers={"X-Index-Error": "embedding_failed"})
@@ -452,13 +518,14 @@ def index_status(request: IndexStatusRequest):
     placeholders = ",".join("?" for _ in request.document_ids)
     db = database()
     try:
-        rows = db.execute(f"""SELECT i.document, g.generation, i.chunks, COUNT(c.position) AS current_chunks
+        rows = db.execute(f"""SELECT i.document, g.generation, i.chunks, i.signature, COUNT(c.position) AS current_chunks
             FROM indexed_documents i
             JOIN index_generations g USING(owner, document)
             LEFT JOIN chunks c ON c.owner=i.owner AND c.document=i.document AND c.model=?
             WHERE i.owner=? AND i.document IN ({placeholders})
                 AND NOT EXISTS (SELECT 1 FROM deleted_documents d WHERE d.owner=i.owner AND d.document=i.document)
-            GROUP BY i.document, g.generation, i.chunks""",
+                AND {PUBLISHED_GENERATION}
+            GROUP BY i.document, g.generation, i.chunks, i.signature""",
                           [embedding_model(), request.owner_id, *request.document_ids]).fetchall()
     finally:
         db.close()
@@ -503,7 +570,7 @@ def search_passages(request: PassageSearchRequest, x_allow_provider: bool = Head
     db = database()
     try:
         rows = db.execute(f"SELECT {fields} FROM chunks WHERE owner=? AND document IN ({identifiers}) "
-                          "AND model=? ORDER BY document, position LIMIT ?",
+                          f"AND model=? AND {PUBLISHED_CHUNK} ORDER BY document, position LIMIT ?",
                           [request.owner_id, *request.document_ids, embedding_model(), bound + 1]).fetchall()
     finally:
         db.close()
@@ -528,7 +595,7 @@ def search_passages(request: PassageSearchRequest, x_allow_provider: bool = Head
 @app.post("/preview", dependencies=[Depends(authorize)])
 def preview(request: PreviewRequest):
     selection = [request.owner_id, request.document_id, embedding_model()]
-    where = "owner=? AND document=? AND model=?"
+    where = f"owner=? AND document=? AND model=? AND {PUBLISHED_CHUNK}"
     offset = request.offset
     match = None
     db = database()
@@ -564,7 +631,7 @@ def compare(request: ComparisonRequest):
     db = database()
     try:
         rows = db.execute(f"""SELECT document, position, source, content FROM chunks
-            WHERE owner=? AND document IN ({placeholders}) AND model=? ORDER BY document, position""",
+            WHERE owner=? AND document IN ({placeholders}) AND model=? AND {PUBLISHED_CHUNK} ORDER BY document, position""",
             [request.owner_id, *request.document_ids, embedding_model()]).fetchall()
     finally:
         db.close()
@@ -622,6 +689,7 @@ class MissingDocumentIndex(HTTPException):
 
 
 async def chat_stream_events(request: Question, allow_provider: bool, required_model: str | None, *, preparation_interval=0.2):
+    provider_owner.set(request.owner_id)
     try:
         async with aclosing(prepared_chat_events(request, allow_provider, required_model, preparation_interval)) as events:
             async for event in events:
@@ -707,6 +775,7 @@ async def generation_events(settings, payload, sources, finalize):
     decoder = json.JSONDecoder()
     checks = 0
     try:
+        await asyncio.to_thread(reserve_provider, "chat/completions", payload)
         async with aclosing(stream_provider(settings, payload)) as stream:
             async for delta, usage in stream:
                 if usage is not None:
@@ -786,13 +855,14 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
     pinned = x_required_model if organization else None
     if local_index():
         available = (LOCAL_MODEL,)
-    elif organization and not pinned:
-        available = settings.openai_models
     else:
         available = settings.generation_models
+        if organization and (restricted := allowed_models_header.get()) is not None:
+            approved = set(restricted.split(","))
+            available = tuple(model for model in available if model in approved)
     if pinned is not None and request.model is not None and request.model != pinned:
         raise HTTPException(422, "The model is not approved for this workspace")
-    model = pinned or request.model or available[0]
+    model = pinned or request.model or next(iter(available), None)
     if model not in available:
         if streaming:
             raise ProviderError("provider_model_unavailable", 422)
@@ -803,7 +873,7 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
     db = database()
     try:
         placeholders = ",".join("?" for _ in request.document_ids)
-        rows = db.execute(f"SELECT * FROM chunks WHERE owner=? AND document IN ({placeholders}) AND model=? ORDER BY document, position",
+        rows = db.execute(f"SELECT * FROM chunks WHERE owner=? AND document IN ({placeholders}) AND model=? AND {PUBLISHED_CHUNK} ORDER BY document, position",
                           [request.owner_id, *request.document_ids, embedding_model()]).fetchall()
     finally:
         db.close()

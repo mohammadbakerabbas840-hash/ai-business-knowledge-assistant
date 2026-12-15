@@ -41,6 +41,7 @@ Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
     Route::pattern('organization', '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}');
     Route::get('/user', fn (Request $request) => $request->user());
     Route::patch('/user/locale', [AuthController::class, 'updateLocale']);
+    Route::put('/user/provider-policy', [AuthController::class, 'updateProviderPolicy']);
     Route::post('/search', WorkspaceSearchController::class)->middleware('throttle:15,1,workspace-search:');
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/organizations', [OrganizationController::class, 'index']);

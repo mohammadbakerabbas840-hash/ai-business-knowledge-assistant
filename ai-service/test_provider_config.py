@@ -133,7 +133,7 @@ def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_pat
     monkeypatch.setattr(provider_api.httpx, "Client", create_client)
     query = {"owner_id": "1", "document_ids": ["1"], "question": "How much annual leave is offered?"}
     tenant = "org-019c6d1e-1f20-7a00-8000-000000000001"
-    with TestClient(main.app, headers={"X-Service-Token": "fixture-service-token"}) as client:
+    with TestClient(main.app, headers={"X-Service-Token": "fixture-service-token", "X-Personal-Provider-Consent": "true"}) as client:
         root = client.get("/", follow_redirects=False)
         assert root.status_code == 307 and root.headers["location"] == "/health"
         assert client.get("/health").json() == {"status": "ok"}
@@ -156,8 +156,11 @@ def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_pat
         org_query = {**query, "owner_id": tenant}
         assert client.post("/chat", json=org_query).status_code == 403
         permitted = {"X-Allow-Provider": "true"}
-        assert client.post("/chat", json=org_query, headers=permitted).json()["model"] == "gpt-4.1-mini"
-        assert client.post("/chat", json={**org_query, "model": MODEL}, headers=permitted).status_code == 422
+        assert client.post("/chat", json=org_query, headers=permitted).json()["model"] == MODEL
+        assert client.post("/chat", json={**org_query, "model": MODEL}, headers=permitted).json()["model"] == MODEL
+        assert client.post("/chat", json={**org_query, "model": MODEL},
+                           headers={**permitted, "X-Allowed-Models": "gpt-4.1-mini"}).status_code == 422
+        assert client.post("/chat", json=org_query, headers={**permitted, "X-Allowed-Models": "gpt-4.1-mini"}).json()["model"] == "gpt-4.1-mini"
         assert client.post("/chat", json=org_query, headers={**permitted, "X-Required-Model": MODEL}).json()["model"] == MODEL
     assert {model for url, model in calls if url.endswith("/embeddings")} == {"text-embedding-3-small"}
 

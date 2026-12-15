@@ -711,7 +711,16 @@ try {
       await evaluate(`document.querySelector('.knowledgeComposer .sendQuestion').click()`);
     };
     await navigate('Home');
+    if (!probeOldModelCatalog) {
+      await waitFor(`document.getElementById('composer-model-status')?.textContent.includes('disabled for this workspace')`, 'Personal provider processing was not denied by default');
+      assert.deepEqual(await evaluate(`Array.from((${selector}).options, option => option.value)`), ['']);
+      await clickControl("document.querySelector('.profileMenu summary bdi').closest('summary')");
+      const consentForm = "document.querySelector('.profileMenu[open] form')";
+      await clickControl(`${consentForm}.querySelector('input[name=allow_provider]')`);
+      await clickControl(`${consentForm}.querySelector('button')`);
+    }
     await waitFor(`(${selector})?.options.length === 3`, 'Configured model groups were not rendered');
+    if (!probeOldModelCatalog) await clickControl("document.querySelector('.profileMenu[open] summary')");
     assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('optgroup'), group => group.label)`), ['OpenAI', 'Google Gemini']);
     assert.equal(await evaluate(`(${selector}).selectedOptions[0].textContent`), 'Default model');
     await choose('gemini/gemini-3.1-flash-lite');

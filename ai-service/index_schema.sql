@@ -21,4 +21,8 @@ CREATE TABLE IF NOT EXISTS index_leases (
     owner text, document text, generation bigint NOT NULL, token text NOT NULL,
     expires_at bigint NOT NULL, PRIMARY KEY (owner, document)
 );
+CREATE TABLE IF NOT EXISTS provider_daily_reservations (
+    owner text NOT NULL, day text NOT NULL, reserved bigint NOT NULL CHECK (reserved >= 0),
+    PRIMARY KEY (owner, day)
+);
 COMMIT;

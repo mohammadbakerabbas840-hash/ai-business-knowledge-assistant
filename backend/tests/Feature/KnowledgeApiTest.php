@@ -30,6 +30,64 @@ class KnowledgeApiTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_personal_provider_policy_uses_current_authenticated_consent_and_budget(): void
+    {
+        $user = User::factory()->create();
+        $other = User::factory()->create();
+        Sanctum::actingAs($user);
+        Http::fake(['*/chat' => Http::response(['answer' => 'Synthetic answer.', 'model' => 'local-router', 'sources' => []])]);
+        $headers = ['X-Personal-Provider-Consent' => 'true', 'X-Provider-Daily-Budget' => '900000'];
+        $this->postJson('/api/chat', ['question' => 'Hello', 'document_ids' => []], $headers)->assertOk();
+        Http::assertSent(fn ($request) => $request->hasHeader('X-Personal-Provider-Consent', 'false')
+            && ! $request->hasHeader('X-Provider-Daily-Budget'));
+
+        $this->putJson('/api/user/provider-policy', ['allows_provider_processing' => true, 'provider_daily_budget_microusd' => 5000,
+            'user_id' => $other->id])->assertOk()->assertJsonPath('allows_provider_processing', true);
+        $this->assertFalse($other->fresh()->allows_provider_processing);
+        $this->postJson('/api/chat', ['question' => 'Hello', 'document_ids' => []], $headers)->assertOk();
+        Http::assertSent(fn ($request) => $request->hasHeader('X-Personal-Provider-Consent', 'true')
+            && $request->hasHeader('X-Provider-Daily-Budget', '5000'));
+        $this->putJson('/api/user/provider-policy', ['allows_provider_processing' => false])->assertOk();
+        $this->postJson('/api/chat', ['question' => 'Hello', 'document_ids' => []], $headers)->assertOk();
+        $this->assertTrue(Http::recorded()->last()[0]->hasHeader('X-Personal-Provider-Consent', 'false'));
+    }
+
+    public function test_library_reports_reindex_requirement_without_changing_original_document_status(): void
+    {
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        $document = Document::create(['user_id' => $user->id, 'name' => 'synthetic.txt', 'path' => 'synthetic.txt', 'status' => 'ready']);
+        Http::fake(['*/index/status' => Http::response(['documents' => (object) []])]);
+        $this->getJson('/api/documents?verify_index=1')->assertOk()->assertJsonPath('data.0.index_compatibility', 'reindex_required');
+        $this->assertSame('ready', $document->fresh()->status);
+        Sanctum::actingAs(User::factory()->create());
+        $this->getJson('/api/documents/'.$document->id.'?verify_index=1')->assertNotFound();
+        Http::assertSentCount(1);
+    }
+
+    public function test_index_job_prevents_external_ingestion_after_requester_loses_membership(): void
+    {
+        $owner = User::factory()->create();
+        $requester = User::factory()->create();
+        Sanctum::actingAs($owner);
+        $organization = $this->postJson('/api/organizations', ['name' => 'Synthetic indexing workspace'])->assertCreated()->json('id');
+        $this->postJson('/api/organizations/'.$organization.'/members', ['user_id' => $requester->id, 'role' => 'manager'])
+            ->assertNoContent();
+        $document = Document::create(['user_id' => $owner->id, 'organization_id' => $organization,
+            'name' => 'synthetic.txt', 'path' => 'synthetic.txt', 'status' => 'pending']);
+        DB::table('organization_members')->where('organization_id', $organization)->where('user_id', $requester->id)->delete();
+        Http::fake();
+        try {
+            (new IndexDocument($document->id, 0, $requester->id))->handle(app(AiService::class));
+            $this->fail('A revoked requester must not reach ingestion.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Document indexing failed.', $error->getMessage());
+        }
+        Http::assertNothingSent();
+        $this->assertSame('failed', $document->fresh()->status);
+        $this->assertSame('The user who requested indexing no longer has access.', $document->fresh()->error);
+    }
+
     public function test_conversations_can_be_renamed_only_while_owned_and_accessible(): void
     {
         $owner = User::factory()->create();
@@ -1118,6 +1176,7 @@ class KnowledgeApiTest extends TestCase
 
         $this->assertDatabaseCount('conversations', 1);
         $this->assertDatabaseCount('messages', 4);
+        $this->getJson('/api/conversations/'.$conversation)->assertOk()->assertJsonPath('preferred_model', 'gemini/gemini-fixture');
         $this->getJson('/api/analytics')->assertOk()->assertJsonPath('providers', [
             ['provider' => 'gemini', 'requests' => 1, 'generation_tokens' => 9, 'estimated_generation_cost_microusd' => 31, 'cost_observations' => 1],
             ['provider' => 'openai', 'requests' => 1, 'generation_tokens' => 9, 'estimated_generation_cost_microusd' => 13, 'cost_observations' => 1],
@@ -1271,6 +1330,16 @@ class KnowledgeApiTest extends TestCase
             ->assertOk()->assertJsonPath('passages.0.name', 'policy.txt')->assertJsonMissingPath('passages.0.path');
         Http::assertSent(fn ($request) => $request['owner_id'] === (string) $user->id
             && $request['document_ids'] === [(string) $allowed->id]);
+    }
+
+    public function test_semantic_search_reports_the_workspace_provider_budget(): void
+    {
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        Document::create(['user_id' => $user->id, 'name' => 'policy.txt', 'path' => 'synthetic', 'status' => 'ready']);
+        Http::fake(['*/search/passages' => Http::response([], 429, ['X-Provider-Error' => 'provider_budget_exceeded'])]);
+        $this->postJson('/api/search', ['mode' => 'hybrid', 'query' => 'annual leave'])
+            ->assertTooManyRequests()->assertJsonPath('message', 'The workspace reached its external AI budget.');
     }
 
     public function test_routed_chat_accepts_empty_document_selection_and_validated_metadata(): void

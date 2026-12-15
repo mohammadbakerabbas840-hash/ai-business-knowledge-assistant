@@ -30,12 +30,15 @@ const SpreadsheetWorkspace = dynamic(() => import('./spreadsheet-workspace').the
   },
 });
 
-type User = { id: number; name: string; email: string; locale?: InterfaceLocale };
-type Organization = { id: string; name: string; role: 'owner' | 'manager' | 'member'; daily_chat_limit?: number | null; allows_provider_processing?: boolean; provider_model?: string | null };
+type ProviderPolicy = { allows_provider_processing?: boolean; provider_daily_budget_microusd?: number | null };
+type User = { id: number; name: string; email: string; locale?: InterfaceLocale } & ProviderPolicy;
+type Organization = { id: string; name: string; role: 'owner' | 'manager' | 'member'; daily_chat_limit?: number | null;
+  provider_model?: string | null; provider_allowed_models?: string[] | null } & ProviderPolicy;
 type KnowledgeBase = { id: number; name: string; department: string | null; requires_approval: boolean };
 type Member = { id: number; name: string; role: Organization['role'] };
 type Document = {
   id: number;
+  index_compatibility?: 'compatible' | 'reindex_required' | 'unknown';
   name: string;
   status: 'pending' | 'processing' | 'ready' | 'failed' | 'deleting';
   error: string | null;
@@ -51,7 +54,7 @@ type Document = {
   expires_on?: string | null;
 };
 type AccessDraft = { documentId: number; restricted: boolean; users: string };
-type Conversation = { id: number; title: string; updated_at?: string };
+type Conversation = { id: number; title: string; updated_at?: string; preferred_model?: string | null };
 type Source = { id: number; document_id: string; name?: string; location: string; excerpt: string };
 type Message = { id?: number; role: string; content: string; sources?: Source[] | null; model?: string; latency_ms?: number; usage?: { total_tokens?: number } };
 type Page<T> = { data: T[]; last_page: number };
@@ -120,7 +123,7 @@ async function allPages<T>(path: string, token: string, organization: string, si
   const first = await load(path);
   const records = [...first.data];
   for (let page = 2; page <= first.last_page; page++) {
-    records.push(...(await load(path + '?page=' + page)).data);
+    records.push(...(await load(path + (path.includes('?') ? '&' : '?') + 'page=' + page)).data);
   }
   return records;
 }
@@ -148,6 +151,9 @@ export default function Workspace() {
   const t = (key: FeatureCopyKey) => translateFeature(locale, key);
   const documentStatusLabel = { pending: copy.pending, processing: copy.processing, failed: copy.failed,
     ready: t('Ready'), deleting: t('Deleting') };
+  const documentStatusText = (doc: Document) => doc.status === 'ready' && doc.index_compatibility === 'reindex_required'
+    ? t('Reindex required') : doc.status === 'ready' && doc.index_compatibility === 'unknown'
+      ? t('Index status unavailable') : documentStatusLabel[doc.status];
   const numeric = new Intl.NumberFormat(interfaceFormattingLocale(locale));
   const memberRoleLabel = { owner: t('Owner'), manager: t('Manager'), member: t('Member') };
 
@@ -422,7 +428,7 @@ export default function Workspace() {
     };
     setLibraryLoading(true);
     void Promise.allSettled([
-      allPages<Document>('/documents', token, organization).then(commit(setDocuments)).catch(commit(report)),
+      allPages<Document>('/documents?verify_index=1', token, organization).then(commit(setDocuments)).catch(commit(report)),
       allPages<KnowledgeBase>('/knowledge-bases', token, organization).then(commit(setBases)).catch(commit(report)),
     ]).then(() => commit(setLibraryLoading)(false));
     api<Organization[]>('/organizations', token).then(commit(setOrganizations)).catch(commit(report));
@@ -501,7 +507,7 @@ export default function Workspace() {
           offset += batch.length;
           const records = await Promise.all(batch.map(async id => {
             try {
-              return [id, await api<Document>('/documents/' + id, token, 'GET', undefined, organization, false, undefined, controller.signal)] as const;
+              return [id, await api<Document>('/documents/' + id + '?verify_index=1', token, 'GET', undefined, organization, false, undefined, controller.signal)] as const;
             } catch (reason) {
               if (reason instanceof Error && 'status' in reason && (reason.status === 403 || reason.status === 404)) return [id, null] as const;
               throw reason;
@@ -509,7 +515,7 @@ export default function Workspace() {
           }));
           if (!active() || requestLock.current) return;
           if (records.some(([, doc]) => doc?.status === 'ready' && doc.supersedes_id && doc.publication_state === 'published')) {
-            const refreshed = await allPages<Document>('/documents', token, organization, controller.signal);
+            const refreshed = await allPages<Document>('/documents?verify_index=1', token, organization, controller.signal);
             if (active() && !requestLock.current) setDocuments(refreshed);
           } else {
             const status = new Map(records);
@@ -558,7 +564,8 @@ export default function Workspace() {
     });
   }
 
-  const ready = selected.filter(id => documents.some(doc => doc.id === id && doc.status === 'ready'));
+  const ready = selected.filter(id => documents.some(doc => doc.id === id && doc.status === 'ready'
+    && doc.index_compatibility !== 'reindex_required' && doc.index_compatibility !== 'unknown'));
   const hasArchivedSelection = documents.some(doc => !!doc.superseded_at && selected.includes(doc.id));
   const today = new Date().toISOString().slice(0, 10);
   const hasUnavailableSelection = documents.some(doc => selected.includes(doc.id)
@@ -566,6 +573,7 @@ export default function Workspace() {
   const needsSources = selected.length === 0 && documentPrompts.some(prompt => question.trim() === t(prompt));
   const chatBlocked = needsSources || selected.length !== ready.length || hasArchivedSelection || hasUnavailableSelection || chatUploads.length > 0;
   const isUsableSource = (doc: Document) => doc.status === 'ready' && !doc.superseded_at
+    && doc.index_compatibility !== 'reindex_required' && doc.index_compatibility !== 'unknown'
     && doc.publication_state !== 'draft' && (!doc.expires_on || doc.expires_on >= today);
   const visibleDocuments = documents.filter(doc => (!baseFilter || String(doc.knowledge_base_id) === baseFilter)
     && (!documentFolder || doc.folder === documentFolder)
@@ -624,6 +632,7 @@ export default function Workspace() {
     const result = await api<Conversation & { messages: Message[]; recent_topics: string[] }>('/conversations/' + id, token, 'GET', undefined, organization);
     followThread.current = true;
     setConversation(result.id);
+    setModel(result.preferred_model ?? '');
     setSearchSnapshot(null);
     setRenaming(false);
     setMessages(result.messages);
@@ -768,7 +777,7 @@ export default function Workspace() {
 
   function sendQuestion(text: string, regenerateMessageId?: number) {
     const regenerating = regenerateMessageId !== undefined;
-    if (!text || (regenerating ? conversation === null : chatBlocked) || modelChoiceBlocked || requestLock.current) return;
+    if (!text || (regenerating ? conversation === null : chatBlocked) || modelChoiceBlocked || providerConsentBlocked || requestLock.current) return;
     followThread.current = true;
     const fromHome = view === 'overview';
     if (fromHome) {
@@ -811,7 +820,7 @@ export default function Workspace() {
         if (!controller.signal.aborted) {
           const modelUnavailable = reason instanceof Error && 'code' in reason && reason.code === 'provider_model_unavailable';
           const indexMissing = reason instanceof Error && 'code' in reason && reason.code === 'document_index_missing';
-          if (indexMissing) void allPages<Document>('/documents', token, organization).then(items => {
+          if (indexMissing) void allPages<Document>('/documents?verify_index=1', token, organization).then(items => {
             if (activeToken.current === token && activeOrganization.current === organization) setDocuments(items);
           }).catch(() => {});
           if (modelUnavailable && selectedModel) setUnavailableModel(selectedModel);
@@ -862,17 +871,21 @@ export default function Workspace() {
   const current = organizations.find(item => item.id === organization);
   const catalog = models ?? [];
   const providerModels = catalog.filter(option => modelProvider(option.id) !== 'local');
-  const selectableModels = chatModelOptions(catalog, organization ? { allowed: !!current?.allows_provider_processing, pinned: current?.provider_model } : undefined)
+  const providerAllowed = !!(organization ? current?.allows_provider_processing : user?.allows_provider_processing);
+  const providerConsentBlocked = providerModels.length > 0 && !providerAllowed;
+  const selectableModels = chatModelOptions(catalog, { allowed: providerAllowed, pinned: current?.provider_model, allowlist: current?.provider_allowed_models })
     .filter(option => option.id !== unavailableModel);
   const selectedModel = selectableModels.some(option => option.id === model) ? model : '';
-  const modelChoiceBlocked = model !== '' && !selectedModel;
+  const noApprovedModel = providerAllowed && providerModels.length > 0 && selectableModels.length === 0;
+  const modelChoiceBlocked = (model !== '' && !selectedModel) || noApprovedModel;
   const pinnedModel = current?.provider_model && providerModels.length > 0 && current.allows_provider_processing
     ? selectableModels.find(option => option.id === current.provider_model) : undefined;
   const defaultModelLabel = pinnedModel ? t('Default model') + ' · ' + pinnedModel.label : t('Default model');
   const catalogUnavailable = models !== null && catalog.length === 0;
   const modelStatus = models === null ? t('Loading models…') : catalogUnavailable ? t('No models could be loaded. Retry loading models or choose Default.')
+    : noApprovedModel ? t('The workspace model is unavailable.')
     : modelChoiceBlocked ? t('The selected model is unavailable. Choose a model or select Default to continue.')
-    : organization && providerModels.length && current && !current.allows_provider_processing ? t('Provider models are disabled for this workspace.')
+    : providerConsentBlocked ? t('Provider models are disabled for this workspace.')
     : current?.provider_model && providerModels.length && !pinnedModel ? t('The workspace model is unavailable.') : undefined;
   const mayManage = !organization || current?.role === 'owner' || current?.role === 'manager';
   const memberPath = '/organizations/' + organization + '/members';
@@ -891,8 +904,7 @@ export default function Workspace() {
       return { key: 'document-' + id, name: doc?.name ?? t('Document'),
         activity: doc?.status === 'pending' || doc?.status === 'processing' || busy === 'retry-' + id,
         ready: doc?.status === 'ready' && isUsableSource(doc),
-        status: busy === 'retry-' + id ? t('Retrying…') : doc && (doc.status !== 'ready' || isUsableSource(doc))
-          ? documentStatusLabel[doc.status] : t('Unavailable'),
+        status: busy === 'retry-' + id ? t('Retrying…') : doc ? documentStatusText(doc) : t('Unavailable'),
         error: doc?.error ? translateInterfaceValue(locale, doc.error) : undefined,
         remove: () => removeSource(id),
         retryLabel: doc?.error === missingOriginal ? t('Re-upload original') : undefined,
@@ -901,7 +913,7 @@ export default function Workspace() {
     }),
   ];
   const composeQuestion = <ChatComposer question={question} input={composer} attachButton={attachButton} busy={!!busy || libraryLoading}
-    streaming={busy === 'chat'} blocked={chatBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.')
+    streaming={busy === 'chat'} blocked={chatBlocked || providerConsentBlocked} hint={needsSources ? t('Choose or attach a source for this prompt.')
       : chatBlocked ? undefined
       : selected.length > 0 ? t('Document mode. Answers use the selected sources.')
       : catalog.length > 0 && selectableModels.every(option => modelProvider(option.id) === 'local')
@@ -989,6 +1001,24 @@ export default function Workspace() {
         <details className="profileMenu"><summary><bdi>{user.name}</bdi></summary><div>
           <p><bdi dir="ltr">{user.email}</bdi></p>
           {languagePicker}
+          <form onSubmit={event => {
+            event.preventDefault();
+            const fields = new FormData(event.currentTarget);
+            const budget = fields.get('budget');
+            void run('provider-policy', async () => {
+              const result = await api<ProviderPolicy>('/user/provider-policy', token, 'PUT', {
+                allows_provider_processing: fields.has('allow_provider'),
+                provider_daily_budget_microusd: budget ? Math.round(Number(budget) * 1_000_000) : null,
+              });
+              setUser(previous => previous ? { ...previous, ...result } : previous);
+            });
+          }}>
+            <label><input type="checkbox" name="allow_provider" defaultChecked={user.allows_provider_processing} />{t('Allow external AI processing for Personal')}</label>
+            <small>{t('External AI can receive your questions and authorized document content.')}</small>
+            <label>{t('Daily external AI budget (USD)')}<input type="number" name="budget" min="0" max="1000" step="0.000001"
+              defaultValue={user.provider_daily_budget_microusd == null ? '' : user.provider_daily_budget_microusd / 1_000_000} /></label>
+            <button disabled={!!busy}>{t('Save provider policy')}</button>
+          </form>
           <button type="button" aria-pressed={dark} onClick={() => {
             localStorage.setItem('knowledge-theme', dark ? 'light' : 'dark');
             setDark(!dark);
@@ -1067,7 +1097,7 @@ export default function Workspace() {
               <FileMark name={item.name} />
               {item.status === 'ready' ? <button type="button" disabled={!!busy} title={t('Preview document')}
                 onClick={() => setPreviewTarget({ id: item.id })}><bdi>{item.name}</bdi></button> : <bdi>{item.name}</bdi>}
-              <span className={'status ' + item.status}>{documentStatusLabel[item.status]}</span>
+              <span className={'status ' + item.status}>{documentStatusText(item)}</span>
             </li>)}</ul> : <p className="muted">{t("Upload a document and wait for it to become ready before asking a question.")}</p>}
           <button type="button" disabled={!!busy} onClick={() => navigate('documents')}>{t("View documents")}</button>
           </section>
@@ -1079,7 +1109,7 @@ export default function Workspace() {
           </section>
           <section><h2>{t('Workspace activity')}</h2><div ref={setNotificationOverview} />
             {processingUpdates.length > 0 && <ul>{processingUpdates.slice(0, 4).map(doc => <li key={doc.id}>
-              <bdi>{doc.name}</bdi> <span className={'status ' + doc.status}>{documentStatusLabel[doc.status]}</span>
+              <bdi>{doc.name}</bdi> <span className={'status ' + doc.status}>{documentStatusText(doc)}</span>
             </li>)}</ul>}
           </section>
         </div>
@@ -1118,10 +1148,14 @@ export default function Workspace() {
           <form key={current.id + ':provider'} onSubmit={event => {
             event.preventDefault();
             const fields = new FormData(event.currentTarget);
-            const policy = { allows_provider_processing: fields.has('allow_provider'), provider_model: fields.get('provider_model') || null };
+            const budget = fields.get('budget');
+            const allowedModels = fields.getAll('provider_allowed_models').map(String);
+            const providerPolicy = { allows_provider_processing: fields.has('allow_provider'), provider_model: fields.get('provider_model') || null,
+              provider_daily_budget_microusd: budget ? Math.round(Number(budget) * 1_000_000) : null,
+              ...(providerModels.length > 0 ? { provider_allowed_models: allowedModels.length > 0 ? allowedModels : null } : {}) };
             void run('provider-policy', async () => {
-              const result = await api<Pick<Organization, 'allows_provider_processing' | 'provider_model'>>(
-                '/organizations/' + organization + '/provider-policy', token, 'PUT', policy);
+              const result = await api<ProviderPolicy & Pick<Organization, 'provider_model' | 'provider_allowed_models'>>(
+                '/organizations/' + organization + '/provider-policy', token, 'PUT', providerPolicy);
               setOrganizations(items => items.map(item => item.id === organization ? { ...item, ...result } : item));
               chooseModel('');
               setUnavailableModel('');
@@ -1129,12 +1163,23 @@ export default function Workspace() {
           }}>
             <label><input name="allow_provider" type="checkbox" defaultChecked={current.allows_provider_processing} />{t("Allow AI provider processing")}</label>
             <label>{t("Approved provider model")}<select name="provider_model" defaultValue={current.provider_model ?? ''}>
-              <option value="">{t("Use configured OpenAI models")}</option>
+              <option value="">{t('Use all configured models')}</option>
               {current.provider_model && !providerModels.some(option => option.id === current.provider_model) &&
                 <option value={current.provider_model}>{current.provider_model}{' '}{t("(unavailable)")}</option>}
               {providerModels.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
             </select></label>
-            <small>{t("OpenAI processes embeddings. Pin a Gemini model here to allow Google to generate answers for this workspace.")}</small>
+            <small>{t('OpenAI processes embeddings. Pin a model to restrict answer generation.')}</small>
+            {providerModels.length > 0 && <fieldset>
+              <legend>{t('Allowed generation models')}</legend>
+              <small>{t('Leave all models unchecked to allow any configured model.')}</small>
+              {[...providerModels, ...(current.provider_allowed_models ?? []).filter(id => !providerModels.some(option => option.id === id))
+                .map(id => ({ id, label: id + ' ' + t('(unavailable)') }))].map(option => <label key={option.id}>
+                  <input name="provider_allowed_models" type="checkbox" value={option.id}
+                    defaultChecked={current.provider_allowed_models?.includes(option.id)} /> <bdi>{option.label}</bdi>
+                </label>)}
+            </fieldset>}
+            <label>{t('Daily external AI budget (USD)')}<input type="number" name="budget" min="0" max="1000" step="0.000001"
+              defaultValue={current.provider_daily_budget_microusd == null ? '' : current.provider_daily_budget_microusd / 1_000_000} /></label>
             <button disabled={!!busy}>{t("Save provider policy")}</button>
           </form>
           <form onSubmit={event => {
@@ -1265,7 +1310,7 @@ export default function Workspace() {
         <span className="muted">{t("Select 2–5 indexed documents.")}</span>
       </div>}
       {view === 'search' && <WorkspaceSearch key={organization} results={searchResults} submitted={searchSubmitted} recent={searchRecent} busy={!!busy} onClose={() => navigate('overview')}
-        bases={bases} semantic={providerModels.length > 0 && (!current || !!current.allows_provider_processing)}
+        bases={bases} semantic={providerModels.length > 0 && providerAllowed}
         onSearch={options => void run('workspace-search', async () => {
           setSearchResults(null);
           const result = await api<SearchResults>('/search', token, 'POST', options, organization);
@@ -1391,7 +1436,7 @@ export default function Workspace() {
             catch { setError(t("The clipboard is unavailable in this browser.")); }
           }}>{copiedTurn === index ? <><span aria-hidden="true">✓ </span>{t("Copied")}</> : t("Copy response")}</button>}
           {message.role === 'assistant' && message.id !== undefined && index === messages.length - 1
-            && <button type="button" disabled={!!busy || modelChoiceBlocked} onClick={() => {
+            && <button type="button" disabled={!!busy || modelChoiceBlocked || providerConsentBlocked} onClick={() => {
               const previous = messages.slice(0, index).reverse().find(item => item.role === 'user');
               if (previous) sendQuestion(previous.content, message.id);
             }}>{t("Regenerate answer")}</button>}
@@ -1512,7 +1557,7 @@ export default function Workspace() {
         <input type="checkbox" checked={showPrevious} onChange={event => setShowPrevious(event.target.checked)} />{t("Show previous versions")}</label>}
       <div className={'documentGrid' + (gridDocuments ? ' documentTiles' : '')}>{visibleDocuments.map(doc => <div className="document" key={doc.id}>
         <label><input type="checkbox" disabled={doc.status !== 'ready' || !!busy || (ready.length >= 20 && !selected.includes(doc.id))} checked={selected.includes(doc.id)} onChange={event => setSelected(current => event.target.checked ? [...current, doc.id] : current.filter(id => id !== doc.id))} /><FileMark name={doc.name} /><span dir="auto">{ready.includes(doc.id) ? `${ready.indexOf(doc.id) + 1}. ` : ''}{doc.name}</span></label>
-        <span className={'status ' + doc.status}>{documentStatusLabel[doc.status]}</span>
+        <span className={'status ' + doc.status}>{documentStatusText(doc)}</span>
         {doc.publication_state === 'draft' && <span className="status">{t("Draft")}</span>}
         {doc.expires_on && <span className="status">{doc.expires_on < today ? (t("Expired") + " ") : (t("Expires") + " ")}{doc.expires_on}</span>}
         {(doc.folder || !!doc.tags?.length) && <p className="muted" dir="auto">{[doc.folder, ...(doc.tags ?? [])].filter(Boolean).join(' · ')}</p>}
@@ -1541,7 +1586,7 @@ export default function Workspace() {
         {mayManage && doc.status === 'ready' && doc.publication_state === 'draft' && <button type="button" disabled={!!busy}
           onClick={() => void run('publish', async () => {
             await api('/documents/' + doc.id + '/publish', token, 'POST', undefined, organization);
-            setDocuments(await allPages<Document>('/documents', token, organization));
+            setDocuments(await allPages<Document>('/documents?verify_index=1', token, organization));
           })}>{t("Publish draft")}</button>}
         {mayManage && doc.status !== 'deleting' && <button type="button" disabled={!!busy} onClick={() => setEditingMetadata(doc.id)}>{t("Edit metadata")}</button>}
         {editingMetadata === doc.id && <form className="documentAccess" onSubmit={event => {
@@ -1615,7 +1660,7 @@ export default function Workspace() {
       selected={selected} loading={libraryLoading} number={numeric}
       label={id => {
         const doc = documents.find(item => item.id === id);
-        return !doc || (doc.status === 'ready' && !isUsableSource(doc)) ? t('Unavailable') : documentStatusLabel[doc.status];
+        return !doc || (doc.status === 'ready' && !isUsableSource(doc) && !doc.index_compatibility) ? t('Unavailable') : documentStatusText(doc);
       }} canSelect={id => selected.length + chatUploads.length < 20 && documents.some(item => item.id === id && isUsableSource(item))}
       onSelect={(id, value) => { if (value) setSelected(ids => ids.includes(id) ? ids : [...ids, id]); else removeSource(id); }}
       close={() => setSourcePickerOpener(null)} t={t} />}

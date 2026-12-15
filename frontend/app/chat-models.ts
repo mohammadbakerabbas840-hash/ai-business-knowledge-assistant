@@ -17,11 +17,11 @@ export function modelProvider(id: string): ModelProvider {
   return id.startsWith('gemini/') ? 'gemini' : 'openai';
 }
 
-export function chatModelOptions(models: Model[], policy?: { allowed: boolean; pinned?: string | null }) {
+export function chatModelOptions(models: Model[], policy?: { allowed: boolean; pinned?: string | null; allowlist?: string[] | null }) {
   return models.filter(({ id }) => {
     const provider = modelProvider(id);
     if (!policy || provider === 'local') return true;
     if (!policy.allowed) return false;
-    return policy.pinned ? id === policy.pinned : provider === 'openai';
+    return (!policy.pinned || id === policy.pinned) && (!policy.allowlist || policy.allowlist.includes(id));
   });
 }

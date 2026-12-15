@@ -1,5 +1,18 @@
 // English source keys supply the English fallback and require a nonempty Arabic translation.
 export const featureCopy = {
+  "Allow external AI processing for Personal": "السماح بمعالجة بيانات مساحة العمل الشخصية لدى مزوّدي الذكاء الاصطناعي الخارجيين",
+  "External AI can receive your questions and authorized document content.": "قد يتلقّى المزوّدون الخارجيون أسئلتك ومحتوى المستندات المصرّح لك بالوصول إليها.",
+  "Daily external AI budget (USD)": "الميزانية اليومية للمزوّدين الخارجيين (بالدولار الأمريكي)",
+  "Use all configured models": "استخدام جميع النماذج المُعدّة",
+  "Allowed generation models": "نماذج التوليد المسموح بها",
+  "Leave all models unchecked to allow any configured model.": "اترك جميع الخيارات فارغة للسماح باستخدام أي نموذج مُعدّ.",
+  "OpenAI processes embeddings. Pin a model to restrict answer generation.": "تتولّى OpenAI إنشاء التضمينات. يمكنك تثبيت نموذج واحد لتقييد توليد الإجابات.",
+  "Reindex required": "تجب إعادة الفهرسة",
+  "Index status unavailable": "حالة الفهرس غير متاحة",
+  "The workspace reached its external AI budget.": "بلغت مساحة العمل حدّ ميزانيتها للمزوّدين الخارجيين.",
+  "The external AI budget could not be verified. Try again later.": "تعذّر التحقّق من ميزانية المزوّدين الخارجيين. أعد المحاولة لاحقًا.",
+  "The user who requested indexing no longer has access.": "لم يعد المستخدم الذي طلب الفهرسة يملك صلاحية الوصول.",
+  "Choose a configured provider model.": "اختر نموذجًا من النماذج المُعدّة.",
   "The original document is unavailable. Re-upload the same file to recover it.": "الملف الأصلي غير متاح. أعد رفع الملف نفسه لاستعادته.",
   "Re-upload original": "إعادة رفع الملف الأصلي",
   "Choose an identical copy of the original document.": "اختر نسخة مطابقة من المستند الأصلي.",

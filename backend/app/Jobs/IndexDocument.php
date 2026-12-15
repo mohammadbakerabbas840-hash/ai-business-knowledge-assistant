@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\Document;
 use App\Services\AiService;
 use App\Services\DocumentStorageException;
+use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -14,6 +15,7 @@ use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Throwable;
 
 class IndexDocument implements ShouldQueue
@@ -26,11 +28,14 @@ class IndexDocument implements ShouldQueue
 
     public int $generation = 0;
 
+    public ?int $actorId = null;
+
     private const INVALID_RESULT = 'Invalid indexing result.';
 
-    public function __construct(public int $documentId, int $generation = 0)
+    public function __construct(public int $documentId, int $generation = 0, ?int $actorId = null)
     {
         $this->generation = $generation;
+        $this->actorId = $actorId;
     }
 
     public function handle(AiService $ai): void
@@ -46,11 +51,14 @@ class IndexDocument implements ShouldQueue
             return;
         }
         try {
-            $result = $ai->ingest($document);
+            $workspace = new Workspace($this->actorId ?? $document->user_id, $document->organization_id);
+            $workspace->authorize(write: true);
+            abort_unless($workspace->documents()->whereKey($document->id)->exists(), 404);
+            $result = $ai->ingest($document, $this->actorId !== null);
             if (! is_int($result['chunks'] ?? null) || $result['chunks'] < 1 || $result['chunks'] > 500) {
                 throw new RuntimeException(self::INVALID_RESULT);
             }
-            $this->publishIndex($document, $result['chunks']);
+            $this->publishIndex($document, $workspace, $result['chunks']);
         } catch (Throwable $error) {
             $this->failed($error);
             Log::warning('knowledge.index_failed', [
@@ -63,9 +71,9 @@ class IndexDocument implements ShouldQueue
         }
     }
 
-    private function publishIndex(Document $document, int $chunks): void
+    private function publishIndex(Document $document, Workspace $workspace, int $chunks): void
     {
-        DB::transaction(function () use ($document, $chunks) {
+        DB::transaction(function () use ($document, $workspace, $chunks) {
             try {
                 $versions = $document->lockFamily();
             } catch (ModelNotFoundException) {
@@ -75,6 +83,8 @@ class IndexDocument implements ShouldQueue
             if ($indexed?->status !== 'processing' || $indexed->index_generation !== $this->generation) {
                 return;
             }
+            $workspace->authorize(write: true);
+            abort_unless($workspace->documents()->whereKey($indexed->id)->exists(), 404);
             if ($indexed->chunks === 0 && $indexed->publication_state === 'published') {
                 if ($indexed->expires_on !== null && $indexed->expires_on->toDateString() < now()->toDateString()) {
                     $indexed->publication_state = 'draft';
@@ -96,6 +106,9 @@ class IndexDocument implements ShouldQueue
     {
         $detail = $exception instanceof DocumentStorageException ? $exception->getMessage() : match ($this->failureCode($exception)) {
             'processing_forbidden' => 'This workspace has not enabled provider processing.',
+            'index_actor_forbidden' => 'The user who requested indexing no longer has access.',
+            'provider_budget_exceeded' => 'The workspace reached its external AI budget.',
+            'provider_budget_configuration' => 'The external AI budget could not be verified. Try again later.',
             'document_parse_failed' => 'The document could not be parsed. Check its format and try again.',
             'embedding_failed' => 'The embedding provider could not index this document. Try again later.',
             'index_unavailable' => 'The document index is temporarily unavailable. Try again later.',
@@ -124,7 +137,8 @@ class IndexDocument implements ShouldQueue
         }
         if ($error instanceof RequestException) {
             $reason = $error->response->header('X-Index-Error');
-            if (in_array($reason, ['document_parse_failed', 'embedding_failed', 'index_unavailable'], true)) {
+            if (in_array($reason, ['document_parse_failed', 'embedding_failed', 'index_unavailable',
+                'provider_budget_exceeded', 'provider_budget_configuration'], true)) {
                 return $reason;
             }
 
@@ -136,6 +150,9 @@ class IndexDocument implements ShouldQueue
         }
         if ($error instanceof ConnectionException) {
             return 'index_unavailable';
+        }
+        if ($error instanceof HttpExceptionInterface && in_array($error->getStatusCode(), [403, 404], true)) {
+            return 'index_actor_forbidden';
         }
 
         return $error?->getMessage() === self::INVALID_RESULT ? 'invalid_index_result' : 'unexpected';

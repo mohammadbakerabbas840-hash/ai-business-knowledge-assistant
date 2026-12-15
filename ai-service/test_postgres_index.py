@@ -2,7 +2,7 @@ import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -35,7 +35,7 @@ def test_postgres_persists_vector_generations_and_tombstones_across_app_lifecycl
     outsider = str(int(owner) + 1)
     monkeypatch.setattr(main, "embed", lambda texts: [[1.0, 0.0, 0.5] for _ in texts])
     create = {"owner_id": owner, "document_id": "11", "generation": 1}
-    headers = {"X-Service-Token": "storage-test-token"}
+    headers = {"X-Service-Token": "storage-test-token", "X-Personal-Provider-Consent": "true"}
     files = {"file": ("policy.txt", b"Annual leave is 25 days.")}
     with TestClient(main.app, headers=headers) as client:
         assert client.post("/documents", data=create, files=files).json() == {"chunks": 1}
@@ -66,7 +66,7 @@ def test_postgres_lease_excludes_a_second_worker_and_deletion_fences_the_first(p
     monkeypatch.setattr(main, "embed", embed)
     data = {"owner_id": owner, "document_id": "12", "generation": 1}
     files = {"file": ("policy.txt", b"Synthetic concurrent index policy.")}
-    with TestClient(main.app, headers={"X-Service-Token": "storage-test-token"}) as client, ThreadPoolExecutor(1) as worker:
+    with TestClient(main.app, headers={"X-Service-Token": "storage-test-token", "X-Personal-Provider-Consent": "true"}) as client, ThreadPoolExecutor(1) as worker:
         first = worker.submit(client.post, "/documents", data=data, files=files)
         try:
             assert started.wait(timeout=8)
@@ -76,6 +76,27 @@ def test_postgres_lease_excludes_a_second_worker_and_deletion_fences_the_first(p
             resume.set()
         assert first.result(timeout=10).status_code == 409
         assert client.post("/index/status", json={"owner_id": owner, "document_ids": ["12"]}).json() == {"documents": {}}
+
+
+def test_postgres_concurrent_requests_reserve_against_one_daily_budget(postgres, monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER_RATES", '{"synthetic-model":[0,1000000]}')
+    monkeypatch.setenv("AI_PROVIDER_DAILY_MICRO_USD", "10")
+    owner = str(uuid4().int % 10**14 + 10**14)
+    barrier = Barrier(2, timeout=10)
+
+    def request(_):
+        token = main.provider_owner.set(owner)
+        try:
+            barrier.wait()
+            main.reserve_provider("chat/completions", {"model": "synthetic-model", "max_completion_tokens": 10})
+            return 200
+        except main.ProviderError as error:
+            return error.status_code
+        finally:
+            main.provider_owner.reset(token)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(request, range(2))) == [200, 429]
 
 
 def test_sqlite_index_can_import_once_without_mutating_source(postgres, monkeypatch, tmp_path):

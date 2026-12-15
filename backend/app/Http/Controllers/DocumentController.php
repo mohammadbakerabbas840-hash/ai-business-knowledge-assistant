@@ -39,7 +39,12 @@ class DocumentController extends Controller
             $documents->where('knowledge_base_id', $base->id);
         }
 
-        return $documents->latest('id')->paginate(20);
+        $page = $documents->latest('id')->paginate(20);
+        if ($request->boolean('verify_index')) {
+            $this->verifyIndexes($workspace, $page->getCollection());
+        }
+
+        return $page;
     }
 
     public function store(Request $request): JsonResponse
@@ -157,7 +162,7 @@ class DocumentController extends Controller
                         DB::table('organizations')->where('id', $workspace->organizationId)->update(['restricted_history' => true]);
                     }
                     $this->notifications->document($document, 'document_uploaded');
-                    IndexDocument::dispatch($document->id)->afterCommit();
+                    IndexDocument::dispatch($document->id, 0, $workspace->userId)->afterCommit();
 
                     return $document;
                 });
@@ -191,7 +196,7 @@ class DocumentController extends Controller
                     }
                     $document->update(['path' => $path, 'storage_disk' => $disk, 'status' => 'pending', 'error' => null,
                         'index_started_at' => null, 'index_generation' => $document->index_generation + 1]);
-                    IndexDocument::dispatch($document->id, $document->index_generation)->afterCommit();
+                    IndexDocument::dispatch($document->id, $document->index_generation, $workspace->userId)->afterCommit();
 
                     return $document;
                 });
@@ -217,7 +222,36 @@ class DocumentController extends Controller
 
     public function show(Request $request, int $document): Document
     {
-        return Workspace::from($request)->documents()->findOrFail($document);
+        $workspace = Workspace::from($request);
+        $record = $workspace->documents()->findOrFail($document);
+        if ($request->boolean('verify_index')) {
+            $this->verifyIndexes($workspace, new Collection([$record]));
+        }
+
+        return $record;
+    }
+
+    private function verifyIndexes(Workspace $workspace, Collection $documents): void
+    {
+        $ready = $documents->where('status', 'ready');
+        if ($ready->isEmpty()) {
+            return;
+        }
+
+        try {
+            $indexes = app(AiService::class)->indexStatus($workspace->indexOwner(), array_map('strval', $ready->modelKeys()));
+        } catch (ConnectionException|RequestException|\RuntimeException) {
+            $indexes = null;
+        }
+
+        $workspace->authorize();
+        abort_unless($workspace->documents()->whereKey($ready->modelKeys())->count() === $ready->count(), 404);
+        foreach ($ready as $document) {
+            $index = $indexes[$document->id] ?? null;
+            $document->setAttribute('index_compatibility', $indexes === null ? 'unknown'
+                : (($index['generation'] ?? null) === (int) $document->index_generation && ($index['chunks'] ?? 0) > 0
+                    ? 'compatible' : 'reindex_required'));
+        }
     }
 
     public function download(Request $request, int $document): StreamedResponse
@@ -523,7 +557,7 @@ class DocumentController extends Controller
                 }
                 $owned->update(['status' => 'pending', 'error' => null, 'index_started_at' => null,
                     'index_generation' => $owned->index_generation + 1]);
-                IndexDocument::dispatch($owned->id, $owned->index_generation)->afterCommit();
+                IndexDocument::dispatch($owned->id, $owned->index_generation, $workspace->userId)->afterCommit();
 
                 return response()->json($owned->fresh(), 202);
             });

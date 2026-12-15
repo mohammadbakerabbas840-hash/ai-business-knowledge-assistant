@@ -29,7 +29,59 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("AI_SERVICE_TOKEN", "test-secret")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(main, "embed", lambda texts: [[1.0, 0.0] for _ in texts])
-    return TestClient(main.app, headers={"X-Service-Token": "test-secret"})
+    return TestClient(main.app, headers={"X-Service-Token": "test-secret", "X-Personal-Provider-Consent": "true"})
+
+
+def test_personal_provider_consent_cannot_be_replaced_with_organization_flag(client, monkeypatch):
+    monkeypatch.setattr(main, "embed", lambda *_: pytest.fail("Unconsented embedding"))
+    monkeypatch.setattr(main, "provider", lambda *_: pytest.fail("Unconsented generation"))
+    client.headers.pop("X-Personal-Provider-Consent")
+    headers = {"X-Allow-Provider": "true"}
+    question = {"owner_id": "1", "document_ids": [], "question": "Write a business introduction."}
+    assert client.post("/chat", headers=headers, json=question).status_code == 403
+    assert client.post("/documents", headers=headers, data={"owner_id": "1", "document_id": "1"},
+                       files={"file": ("policy.txt", b"Synthetic business document.")}).status_code == 403
+    with client.stream("POST", "/chat/stream", headers=headers, json=question) as response:
+        assert any(event.get("status") == 403 for event in map(json.loads, response.iter_lines()))
+
+
+def test_budget_reservation_is_atomic_and_never_refunded_on_incomplete_usage(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setenv("AI_PROVIDER_RATES", '{"test-model":[0,1000000]}')
+    monkeypatch.setenv("AI_PROVIDER_DAILY_MICRO_USD", "10")
+    barrier = Barrier(2, timeout=10)
+
+    def allocate():
+        token = main.provider_owner.set("1")
+        try:
+            barrier.wait()
+            main.reserve_provider("chat/completions", {"model": "test-model", "max_completion_tokens": 10})
+            return 200
+        except main.ProviderError as error:
+            return error.status_code
+        finally:
+            main.provider_owner.reset(token)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: allocate(), range(2))) == [200, 429]
+    db = main.database()
+    try:
+        assert db.execute("SELECT reserved FROM provider_daily_reservations WHERE owner=?", ("1",)).fetchone()["reserved"] == 10
+    finally:
+        db.close()
+
+
+def test_zero_budget_blocks_generation_before_transport_with_default_rates(client, monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER_RATES", "")
+    monkeypatch.setenv("AI_PROVIDER_DAILY_MICRO_USD", "0")
+    monkeypatch.setattr(main, "stream_provider", lambda *_: pytest.fail("Denied generation reached the provider"))
+    with client.stream("POST", "/chat/stream", json={"owner_id": "1", "document_ids": [],
+                                                    "question": "Draft a synthetic welcome letter."}) as response:
+        assert list(map(json.loads, response.iter_lines()))[-1] == {
+            "type": "error", "status": 429, "code": "provider_budget_exceeded",
+        }
 
 
 @pytest.mark.parametrize(("model", "question", "answer"), [
@@ -154,8 +206,12 @@ def test_passage_search_ranks_authorized_text_without_provider_calls(client, mon
 
 @pytest.mark.parametrize("gemini", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_provider_sse_checks_incremental_claims_and_final_usage(client, monkeypatch, gemini, interrupted):
+@pytest.mark.parametrize("replacement", [False, True])
+def test_provider_sse_checks_incremental_claims_and_final_usage(client, monkeypatch, gemini, interrupted, replacement):
     monkeypatch.setenv("GEMINI_API_KEY", "fixture-gemini-credential")
+    if replacement:
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-6-luna")
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     assert upload(client).status_code == 200
     claim = json.dumps({"text": "Annual leave is 20 days.", "evidence": [
         {"source_id": 1, "quote": "Annual leave is 20 days."},
@@ -189,8 +245,17 @@ def test_provider_sse_checks_incremental_claims_and_final_usage(client, monkeypa
         if gemini:
             assert request.url.path.endswith(":streamGenerateContent")
             assert request.url.params["alt"] == "sse"
+            assert body["generationConfig"]["responseMimeType"] == "application/json"
+            if replacement:
+                assert request.url.path.endswith("/gemini-3.5-flash-lite:streamGenerateContent")
+                assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
         else:
             assert body["stream"] is True and body["stream_options"]["include_usage"] is True
+            assert body["response_format"] == {"type": "json_object"}
+            if replacement:
+                assert body["model"] == "gpt-6-luna"
+                assert body["reasoning_effort"] == "none"
+                assert body["temperature"] == 0.2
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body())
 
     monkeypatch.setattr(provider_api.httpx, "AsyncClient",
@@ -306,6 +371,7 @@ def test_heartbeat_keeps_pending_stream_observable_and_closes_provider_on_discon
 
 def test_disconnect_while_query_embedding_prevents_generation(client, monkeypatch):
     assert upload(client).status_code == 200
+    monkeypatch.setattr(main, "personal_provider_consent", main.ContextVar("test_consent", default=True))
     embedding_started, finish_embedding, finished = Event(), Event(), Event()
 
     def paused_embedding(_texts):

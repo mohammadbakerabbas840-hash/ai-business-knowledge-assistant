@@ -26,7 +26,7 @@ PROVIDER_CLOSE_TIMEOUT = 2
 
 class ProviderError(HTTPException):
     def __init__(self, code: str, status: int = 502):
-        super().__init__(status, "AI provider request failed")
+        super().__init__(status, "AI provider request failed", headers={"X-Provider-Error": code})
         self.code = code
 
 
@@ -98,6 +98,8 @@ def _gemini_request(settings: ProviderSettings, payload: dict, *, stream: bool =
         raise HTTPException(422, "The selected model is unavailable")
     system, user = payload["messages"]
     generation_config = {"maxOutputTokens": payload["max_completion_tokens"]}
+    if model == "gemini/gemini-3.5-flash-lite":
+        generation_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
     if "response_format" in payload:
         generation_config.update(responseMimeType="application/json", responseJsonSchema=CLAIM_RESPONSE_SCHEMA)
     operation = ":streamGenerateContent?alt=sse" if stream else ":generateContent"
@@ -170,7 +172,7 @@ async def stream_provider(settings: ProviderSettings, payload: dict):
             raise HTTPException(503, "OpenAI generation is unavailable")
         url = settings.openai_url + "/chat/completions"
         headers = {"Authorization": "Bearer " + settings.openai_key}
-        body = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        body = {**openai_chat_payload(payload), "stream": True, "stream_options": {"include_usage": True}}
 
     finish = None
     usage = {}
@@ -265,10 +267,18 @@ async def stream_provider(settings: ProviderSettings, payload: dict):
     yield "", {**usage, "_reported_model": reported_model} if reported_model else usage
 
 
+def openai_chat_payload(payload: dict) -> dict:
+    model = payload["model"]
+    if model == "gpt-6-luna" or model.startswith("gpt-6-luna-"):
+        return {**payload, "reasoning_effort": "none"}
+    return payload
+
+
 def call_provider(settings: ProviderSettings, path: str, payload: dict) -> dict:
     if path == "chat/completions" and payload["model"].startswith(GEMINI_PREFIX):
         return _gemini(settings, payload)
     if not settings.openai_key:
         raise HTTPException(503, "OpenAI processing is unavailable")
     return _request(settings, settings.openai_url + "/" + path, {"Authorization": "Bearer " + settings.openai_key},
-                    payload, 35 if path == "embeddings" else 110, retry_connect_timeout=path == "embeddings")
+                    payload if path == "embeddings" else openai_chat_payload(payload),
+                    35 if path == "embeddings" else 110, retry_connect_timeout=path == "embeddings")

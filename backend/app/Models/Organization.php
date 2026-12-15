@@ -12,9 +12,10 @@ class Organization extends Model
 {
     use HasUuids;
 
-    protected $fillable = ['name', 'daily_chat_limit', 'allows_provider_processing', 'provider_model'];
+    protected $fillable = ['name', 'daily_chat_limit', 'allows_provider_processing', 'provider_model',
+        'provider_daily_budget_microusd', 'provider_allowed_models'];
 
-    protected $casts = ['allows_provider_processing' => 'boolean'];
+    protected $casts = ['allows_provider_processing' => 'boolean', 'provider_allowed_models' => 'array'];
 
     public static function ownedBy(string $organization, int $user): Builder
     {
