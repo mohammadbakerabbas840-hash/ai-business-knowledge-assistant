@@ -184,17 +184,47 @@ jobs:
             createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USERNAME" "$database"
             psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USERNAME" -d "$database" -v ON_ERROR_STOP=1 -f ai-service/index_schema.sql
           done
-          export TEST_PGVECTOR_DSN="postgresql://$DB_USERNAME:$PGPASSWORD@$DB_HOST:$DB_PORT/vector_ci"
-          python -m pytest -q ai-service/test_postgres_index.py -k 'not sqlite' --junitxml=/tmp/vector-test.xml
-          export TEST_PGVECTOR_DSN="postgresql://$DB_USERNAME:$PGPASSWORD@$DB_HOST:$DB_PORT/import_ci"
-          python -m pytest -q ai-service/test_postgres_index.py -k sqlite --junitxml=/tmp/import-test.xml
-          python - <<'PY'
+          verify_postgres_cases() {
+            local database="$1" name report
+            shift
+            report="/tmp/$database-test.xml"
+            local -a cases=()
+            for name in "$@"; do
+              cases+=("ai-service/test_postgres_index.py::$name")
+            done
+            TEST_PGVECTOR_DSN="postgresql://$DB_USERNAME:$PGPASSWORD@$DB_HOST:$DB_PORT/$database" \
+              python -m pytest -q "${cases[@]}" --junitxml="$report"
+            python - "$report" "$@" <<'PY'
+          import sys
+          from collections import Counter
           from xml.etree import ElementTree
-          for name, expected in (("vector", 2), ("import", 1)):
-              tests = list(ElementTree.parse(f"/tmp/{name}-test.xml").iter("testcase"))
-              if len(tests) != expected or any(test.find("skipped") is not None for test in tests):
-                  raise SystemExit(f"{name} PostgreSQL gate missed mandatory test cases")
+
+          report, *expected = sys.argv[1:]
+          passed = Counter()
+          for case in ElementTree.parse(report).iter("testcase"):
+              identity = f"{case.get('classname')}.{case.get('name')}"
+              for outcome in ("skipped", "failure", "error"):
+                  if case.find(outcome) is not None:
+                      raise SystemExit(f"{identity}: {outcome} in {report}")
+              passed[case.get("name")] += 1
+          required = Counter(expected)
+          if passed != required:
+              raise SystemExit(
+                  f"{report} did not verify exactly the mandatory PostgreSQL cases. "
+                  f"Missing: {list((required - passed).elements())}. "
+                  f"Unexpected or duplicate: {list((passed - required).elements())}."
+              )
+          print(f"{report}: verified {sum(passed.values())} mandatory PostgreSQL cases")
           PY
+          }
+
+          verify_postgres_cases vector_ci \
+            test_postgres_persists_vector_generations_and_tombstones_across_app_lifecycles \
+            test_postgres_lease_excludes_a_second_worker_and_deletion_fences_the_first \
+            test_postgres_concurrent_requests_reserve_against_one_daily_budget
+          # Import requires an empty database, separate from the persistence tests.
+          verify_postgres_cases import_ci \
+            test_sqlite_index_can_import_once_without_mutating_source
 
   release-gate:
     runs-on: ubuntu-24.04
