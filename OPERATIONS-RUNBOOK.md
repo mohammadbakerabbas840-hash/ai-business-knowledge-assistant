@@ -172,14 +172,52 @@ Attach image build logs, migration results, parser and scanner tests, network an
 
 ## External provider activation and rollback
 
-1. Keep the connected stage in local mode. Create a separate isolated stage with an empty Laravel database, private original storage and separate index. Limit ingress to the test operator. Use a synthetic account and a single synthetic organization. Confirm that personal data, other tenants, scheduled queue work and real credentials from unrelated accounts are absent. Take a matching database, index and private-storage snapshot while writers and workers are quiesced.
-2. In the isolated stage, apply the Laravel migration with `php artisan migrate --force`. Apply `psql -v ON_ERROR_STOP=1 -f ai-service/index_schema.sql` as the index schema owner against its dedicated database. Grant the FastAPI runtime role SELECT, INSERT and UPDATE on `knowledge_index.provider_daily_reservations` in addition to its existing grants. Update FastAPI, Laravel and Laravel’s workers, then Next.js while still in local mode. Verify readiness, the matching release IDs, private authentication and local cited chat.
-3. Confirm the upload hash and synthetic organization ID of the single **Horizon Test Company** document in the test inventory. Ensure no other upload, retry or pending indexing jobs can execute in this stage. Switching mode is a FastAPI configuration change and does not reindex originals. New or previously queued indexing work can call embeddings once provider mode and applicable consent are both enabled. Drain or quarantine old jobs while local.
-4. Obtain fresh approval for a proposed maximum of **US$0.03** for the complete run. Set `AI_PROVIDER_DAILY_MICRO_USD=30000` in the isolated FastAPI service and the same organization cap. Use only one workspace and one UTC date. Set `AI_PROVIDER_RATES` if any candidate’s reviewed current pricing differs from the built-in standard rates or if a custom gateway is used. Set protected provider keys and explicit configured model IDs for the chosen candidates. Preserve the previously selected embedding model. Retain approved generation usage rates in Laravel’s `AI_GENERATION_RATES` for its separate reporting.
-5. With approval, enable provider mode only in that isolated stage. Confirm default-deny in Personal and allow the two approved models in the synthetic organization. Select **Reindex** on the single verified document and wait for its matching generation to become ready. Confirm that no automatic reindex was queued and no other document was touched. Submit one short synthetic general question and one known-answer question grounded only in that document per provider. Verify the returned actual model, exact citation, usage, and terminal event. Treat unexpected errors or unknown usage as consumed reservation. Stop on unexpected attempts, quota/cost warnings, a missing terminal event, incorrect attribution or usage outside the approved envelope.
-6. Before the test window, enumerate calls and conservative reserves, including indexing, both query embeddings, the one permitted embedding connection retry and four generation attempts. Check available budget and stop before a retry would exceed it. A failed embedding connection can be retried once. Generation is attempted once per dispatch. Use a repeated successful turn ID only when verifying a saved replay. Check cold-start latency and the frontend proxy deadline in the intended target separately.
-7. Disable provider mode first to stop new external requests, then drain active requests or workers and confirm the local catalog. Preserve reservations and provider usage evidence. Revert service images as a matched set only in local mode. Retain additive database columns and the ledger while rolling back an image. If a provider-mode reindex replaced a local index, restore its verified, compatible snapshot with writers stopped or locally reindex the authorized original. Audit the index, ownership, original SHA-256, and cited answer after rollback. Do not restore a whole shared database over newer writes.
+### Restricted qualification
 
-Reservations are atomic per workspace and UTC day with a shared PostgreSQL index. A zero cap blocks dispatch and a lower workspace cap overrides the service ceiling. If both caps are unset, this ledger does not prevent dispatch. A reservation remains charged for the day when provider usage is unknown or incomplete. The reserve includes the capped output and a conservative estimate of input and permitted retries. Monitor it as an application control. Provider invoices, account-wide budgets and processing already underway after a disconnect are separate.
+Keep hosted staging in local mode until the following steps have been authorized. Use the dedicated synthetic deployment, with a database, index and private original storage isolated from production. Stop or drain the Laravel queue before changing service configuration. Confirm that the original is synthetic, that only the designated operator is a member, and that the workspace has one document and one version. Set its Laravel daily chat limit to four before arming qualification. Take a matching PostgreSQL, index and private-original snapshot with writers paused. Apply pending Laravel migrations with `php artisan migrate --force` and initialize the dedicated index with `psql -v ON_ERROR_STOP=1 -f ai-service/index_schema.sql` if needed. This change uses the existing reservation table. Verify that the FastAPI runtime role has SELECT, INSERT and UPDATE on `knowledge_index.provider_daily_reservations`.
 
-Include `knowledge_index.provider_daily_reservations` in PostgreSQL backups. The SQLite vector import transfers index data only. Before moving or restoring the budget store mid-day, keep provider mode disabled until the current UTC reservations have been restored or conservatively reconciled. If that history is unavailable, keep provider mode disabled until the next UTC day. Reconcile any provider-side billing separately.
+Set identical values on FastAPI, Laravel web and all Laravel queue workers. Replace the placeholders with the verified identifiers. Select the two exact models that the test provider accounts are approved to use.
+
+```dotenv
+AI_MODE=local
+AI_PROVIDER_QUALIFICATION_ONLY=true
+AI_PROVIDER_QUALIFICATION_ORG_ID=<lowercase-organization-uuid>
+AI_PROVIDER_QUALIFICATION_OPERATOR_ID=<numeric-owner-user-id>
+AI_PROVIDER_QUALIFICATION_DOCUMENT_ID=<numeric-document-id>
+AI_PROVIDER_QUALIFICATION_DOCUMENT_SHA256=<lowercase-64-character-sha256>
+AI_PROVIDER_QUALIFICATION_MODELS=gpt-4.1-mini,gemini/gemini-3.1-flash-lite
+AI_PROVIDER_DAILY_MICRO_USD=30000
+```
+
+`AI_MODE` and the service cap are used by FastAPI. Laravel and FastAPI require matching qualification scope. FastAPI intersects the two approved models with its configured catalog in provider mode. Supply `AI_PROVIDER_RATES` when reviewed rates differ from the built-in rates. Treat the examples as identifiers to verify, and retain the configured OpenAI embedding model. Inject credentials through protected service settings. All budget, attempt and one-reindex counters use the existing persistent index reservation table and its existing grants.
+
+From the isolated Laravel runtime, run the inventory while provider mode is still off:
+
+```sh
+php artisan providers:qualification-inventory
+php artisan documents:recover-indexing
+```
+
+Require a matching measured original hash, the designated owner, one member, one document and version, zero pending or in-flight index jobs and documents, four available chat attempts, an unused reindex, and the expected reservation balance. The inventory reads the private original to verify its bytes. It emits no original content. Run the recovery command without `--apply` for a read-only check.
+
+1. As the designated owner, set the organization policy to the exact approved two-model allowlist, no pin, 30,000 micro-USD, and consent off. Use the authenticated `PUT /api/organizations/<organization-uuid>/provider-policy` request. The allowable body is:
+
+   ```json
+   {
+     "allows_provider_processing": false,
+     "provider_model": null,
+     "provider_allowed_models": ["gpt-4.1-mini", "gemini/gemini-3.1-flash-lite"],
+     "provider_daily_budget_microusd": 30000
+   }
+   ```
+
+2. After approval for the bounded live run, set `AI_MODE=provider` on the isolated FastAPI instance and restart it. Run the inventory again. Confirm the approved catalog, unset pin, consent off and matching qualification scope before enabling consent. Leave Personal consent off. Qualification independently denies Personal processing and freezes the Personal consent endpoint.
+3. Enable consent only in the designated organization with the same policy body and `allows_provider_processing: true`. Resume only its vetted test worker. Reindex the existing document once via `POST /api/documents/<document-id>/retry` with the approved organization selected. The request accepts no replacement bytes. The one reindex attempt is persistent across service restarts. A failed provider attempt can consume it. Stop when it fails and retain the ledger.
+4. Wait for a compatible, ready index. Issue one approved general prompt and one approved grounded prompt for each model. Use the fixture's verified data and select only its approved document. FastAPI drops previous conversation context and denies semantic search and report generation as provider entry points for qualification. It enforces four provider chat attempts per UTC day. Laravel still counts workspace chat attempts under its usual limit. The daily reserve includes interrupted requests, query embeddings and a conservative allowance for embedding connection retries. Stay in one UTC day. Stop on an unexpected provider attempt, missing terminal result, incorrect citation or exceeded reserve.
+5. For rollback, turn organization consent off with `{"allows_provider_processing":false}`, stop new submissions and pause the worker. Return FastAPI to `AI_MODE=local` and confirm readiness. Preserve the complete reservation table, including qualification attempt and reindex rows. After confirming local mode, disarm qualification on both services and restart the worker only when local processing is appropriate. Restore a matched document-generation/index snapshot or locally reindex the exact verified original and verify its citation. In-flight provider work can outlast consent revocation. Use the dedicated qualification provider credential or egress controls for an emergency stop, and reconcile the resulting charges separately.
+
+### Reservation retention
+
+FastAPI reserves provider cost atomically by workspace and UTC day in the shared PostgreSQL index. Qualification caps this at 30,000 micro-USD, and a lower service or workspace cap still applies. A zero cap blocks dispatch. In normal provider mode, leaving both caps unset disables cost reservation. An interrupted call retains its reservation even when usage is missing. Provider invoices and processing after disconnect are separate.
+
+Back up the complete `knowledge_index.provider_daily_reservations` table, including qualification attempt and single-reindex entries. The SQLite vector import transfers index data only. Keep provider mode off during an index move or restore. Restore or conservatively reconcile daily reservations before resuming. If the reindex entry's history cannot be verified, keep that fixture blocked from provider reindexing. The UTC rollover resets daily counters and retains the single-reindex entry.

@@ -1,10 +1,13 @@
 <?php
 
+use App\Jobs\IndexDocument;
 use App\Models\Conversation;
 use App\Models\Document;
+use App\Models\Organization;
 use App\Services\AiService;
 use App\Services\DocumentStorage;
 use App\Services\DocumentStorageException;
+use App\Services\ProviderQualification;
 use App\Services\ReviewActivity;
 use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
@@ -168,3 +171,46 @@ Artisan::command('review-notifications:overdue', function (ReviewActivity $activ
 })->purpose('Record overdue review notifications for the current deadlines');
 
 Schedule::command('review-notifications:overdue')->everyFiveMinutes()->withoutOverlapping(10);
+Artisan::command('providers:qualification-inventory', function (AiService $ai, ProviderQualification $qualification, DocumentStorage $storage): int {
+    $scope = $qualification->scope();
+    $organization = Organization::findOrFail($scope['organization']);
+    $documents = Document::where('organization_id', $organization->id);
+    $approved = (clone $documents)->find($scope['document']);
+    $originalDigest = $approved === null ? null : $storage->digest($approved);
+    $usage = (int) DB::table('workspace_daily_requests')->where([
+        'workspace_key' => 'org-'.$organization->id, 'day' => now()->toDateString(),
+    ])->value('requests');
+    $ledger = $ai->qualificationStatus();
+    $versions = $approved?->version_series === null ? (int) ($approved !== null)
+        : (clone $documents)->where('version_series', $approved->version_series)->count();
+    $indexingJobs = ['pending' => 0, 'in_flight' => 0];
+    foreach (DB::table('jobs')->select(['id', 'reserved_at', 'payload'])->lazyById() as $job) {
+        if ((json_decode($job->payload, true)['displayName'] ?? null) === IndexDocument::class) {
+            $indexingJobs[$job->reserved_at === null ? 'pending' : 'in_flight']++;
+        }
+    }
+    $this->line(json_encode([
+        'organization' => $organization->id,
+        'operator' => $scope['operator'],
+        'membership_count' => $organization->members()->count(),
+        'operator_is_owner' => $organization->members()->where('users.id', $scope['operator'])->wherePivot('role', 'owner')->exists(),
+        'document' => $scope['document'],
+        'original_sha256' => $originalDigest,
+        'sha256_matches' => $originalDigest === $scope['sha256'] && $approved?->sha256 === $scope['sha256'],
+        'version_count' => $versions,
+        'document_count' => (clone $documents)->count(),
+        'pending_documents' => (clone $documents)->where('status', 'pending')->count(),
+        'processing_documents' => (clone $documents)->where('status', 'processing')->count(),
+        'pending_indexing_jobs' => $indexingJobs['pending'],
+        'in_flight_indexing_jobs' => $indexingJobs['in_flight'],
+        'remaining_chat_attempts' => max(0, min((int) $organization->daily_chat_limit - $usage, 4 - $ledger['chat_attempts'])),
+        'consent' => $organization->allows_provider_processing,
+        'daily_budget_microusd' => $organization->provider_daily_budget_microusd,
+        'mode' => $ledger['mode'],
+        'utc_day' => $ledger['utc_day'],
+        'reserved_microusd' => $ledger['reserved_microusd'],
+        'reindex_used' => $ledger['reindex_used'],
+    ], JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT));
+
+    return 0;
+})->purpose('Read the synthetic provider qualification inventory and reservation ledger');

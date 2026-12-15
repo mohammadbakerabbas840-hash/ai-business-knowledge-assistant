@@ -3,6 +3,7 @@
 use App\Http\Middleware\RecordApiRequest;
 use App\Http\Middleware\SetInterfaceLocale;
 use App\Services\DocumentStorageException;
+use App\Services\ProviderQualification;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Contracts\Debug\ShouldntReport;
 use Illuminate\Database\QueryException;
@@ -27,6 +28,7 @@ return Application::configure(basePath: dirname(__DIR__))
         );
         $middleware->append(RecordApiRequest::class);
         $middleware->api(prepend: SetInterfaceLocale::class);
+        $middleware->api(append: ProviderQualification::class);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->report(function (Throwable $error): ?bool {

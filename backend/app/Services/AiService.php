@@ -86,13 +86,16 @@ class AiService
         return $content;
     }
 
-    public function ingest(Document $document, bool $hasRequestActor = false): array
+    public function ingest(Document $document, ?int $actor = null, bool $qualificationReindex = false): array
     {
         $stream = app(DocumentStorage::class)->verifiedRead($document);
         try {
             $owner = Workspace::indexNamespace($document->user_id, $document->organization_id);
-            $policy = $this->providerPolicy($owner);
-            if (! $hasRequestActor) {
+            $policy = $this->attestQualification(fn () => $this->providerPolicy($owner, $qualificationReindex ? $actor : null, [$document->id]));
+            if (isset($policy['X-Qualification-Scope'])) {
+                $policy['X-Qualification-Reindex'] = 'true';
+            }
+            if ($actor === null) {
                 $policy['X-Allow-Provider'] = 'false';
                 if (isset($policy['X-Personal-Provider-Consent'])) {
                     $policy['X-Personal-Provider-Consent'] = 'false';
@@ -128,11 +131,11 @@ class AiService
         }
     }
 
-    public function providerPolicy(string $owner): array
+    public function providerPolicy(string $owner, ?int $actor = null, array $documents = [], ?string $model = null): array
     {
         $organization = str_starts_with($owner, 'org-');
         $policy = $organization
-            ? Organization::query()->find(substr($owner, 4), ['allows_provider_processing', 'provider_model', 'provider_daily_budget_microusd', 'provider_allowed_models'])
+            ? Organization::query()->find(substr($owner, 4), ['allows_provider_processing', 'provider_model', 'provider_daily_budget_microusd', 'provider_allowed_models', 'daily_chat_limit'])
             : User::query()->find($owner, ['allows_provider_processing', 'provider_daily_budget_microusd']);
         $headers = ['X-Allow-Provider' => $policy?->allows_provider_processing ? 'true' : 'false'];
         if (! $organization) {
@@ -148,7 +151,50 @@ class AiService
             $headers['X-Provider-Daily-Budget'] = (string) $policy->provider_daily_budget_microusd;
         }
 
+        $qualification = app(ProviderQualification::class);
+        if ($qualification->enabled()) {
+            $scope = $qualification->scope();
+            $allowed = $policy?->provider_allowed_models ?? [];
+            sort($allowed, SORT_STRING);
+            $qualified = $owner === 'org-'.$scope['organization'] && (string) $actor === $scope['operator']
+                && $policy?->allows_provider_processing && $policy->provider_model === null && $allowed === $scope['models']
+                && (int) $policy->daily_chat_limit === 4 && (int) $policy->provider_daily_budget_microusd === 30000
+                && ($model === null || in_array($model, $scope['models'], true))
+                && ($documents === [] || array_map('strval', $documents) === [$scope['document']]);
+            if ($qualified) {
+                $workspace = new Workspace($actor, $scope['organization']);
+                $workspace->authorize();
+                $qualified = $documents === [] || $workspace->documents()->whereKey($scope['document'])
+                    ->where('sha256', $scope['sha256'])->exists();
+            }
+
+            return $qualified ? [
+                ...$headers, 'X-Qualification-Scope' => $qualification->fingerprint($scope),
+                'X-Qualification-Operator' => $scope['operator'],
+            ] : ['X-Allow-Provider' => 'false', 'X-Personal-Provider-Consent' => 'false'];
+        }
+
         return $headers;
+    }
+
+    public function qualificationStatus(): array
+    {
+        $qualification = app(ProviderQualification::class);
+        $status = $this->client()->timeout(5)->get('/qualification')->throw()->json();
+        abort_unless(is_array($status) && ($status['scope'] ?? null) === $qualification->fingerprint($qualification->scope()), 503);
+
+        return $status;
+    }
+
+    private function attestQualification(callable $currentPolicy): array
+    {
+        $policy = $currentPolicy();
+        if (isset($policy['X-Qualification-Scope'])) {
+            $this->qualificationStatus();
+            abort_unless($policy === $currentPolicy(), 409);
+        }
+
+        return $policy;
     }
 
     public function models(): array
@@ -257,9 +303,10 @@ class AiService
         return $validator->validated();
     }
 
-    public function chat(string $owner, array $documentIds, string $question, ?string $model = null, array $history = []): array
+    public function chat(string $owner, array $documentIds, string $question, ?string $model = null, array $history = [], ?int $actor = null): array
     {
-        $payload = $this->client()->withHeaders($this->providerPolicy($owner))->timeout(165)->post('/chat', [
+        $policy = $this->attestQualification(fn () => $this->providerPolicy($owner, $actor, $documentIds, $model));
+        $payload = $this->client()->withHeaders($policy)->timeout(165)->post('/chat', [
             'owner_id' => $owner,
             'document_ids' => array_map('strval', $documentIds),
             'question' => $question,
@@ -270,9 +317,10 @@ class AiService
         return $this->validateAnswer($payload, $documentIds);
     }
 
-    public function streamChat(string $owner, array $documentIds, string $question, ?string $model, array $history): Generator
+    public function streamChat(string $owner, array $documentIds, string $question, ?string $model, array $history, ?int $actor = null): Generator
     {
-        $response = $this->client()->withHeaders($this->providerPolicy($owner))
+        $policy = $this->attestQualification(fn () => $this->providerPolicy($owner, $actor, $documentIds, $model));
+        $response = $this->client()->withHeaders($policy)
             ->accept('application/x-ndjson')->withOptions(['stream' => true, 'read_timeout' => 150])
             ->timeout(165)->post('/chat/stream', [
                 'owner_id' => $owner,

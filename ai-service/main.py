@@ -67,6 +67,7 @@ RELEASE_PROTOCOL = "1"
 personal_provider_consent = ContextVar("personal_provider_consent", default=False)
 provider_budget_header = ContextVar("provider_budget_header", default=None)
 allowed_models_header = ContextVar("allowed_models_header", default=None)
+qualification_headers = ContextVar("qualification_headers", default=(None, None))
 provider_owner = ContextVar("provider_owner", default=None)
 PROVIDER_RATES = {
     "text-embedding-3-small": (20_000, 0),
@@ -114,6 +115,8 @@ async def correlate(request: Request, call_next):
     consent_reset = personal_provider_consent.set(request.headers.get("X-Personal-Provider-Consent") == "true")
     budget_reset = provider_budget_header.set(request.headers.get("X-Provider-Daily-Budget"))
     allowed_models_reset = allowed_models_header.set(request.headers.get("X-Allowed-Models"))
+    qualification_reset = qualification_headers.set((request.headers.get("X-Qualification-Scope"),
+                                                      request.headers.get("X-Qualification-Operator")))
     started = time.monotonic()
     try:
         response = await call_next(request)
@@ -123,6 +126,7 @@ async def correlate(request: Request, call_next):
                     identifier, route, response.status_code, (time.monotonic() - started) * 1000)
         return response
     finally:
+        qualification_headers.reset(qualification_reset)
         allowed_models_header.reset(allowed_models_reset)
         provider_budget_header.reset(budget_reset)
         personal_provider_consent.reset(consent_reset)
@@ -148,11 +152,15 @@ def authorize(x_service_token: str = Header(default=""), x_knowledge_protocol: s
     stage_elapsed("service_auth", started)
 
 
-def database(*, acquisition_timeout: float | None = None):
+def database(*, acquisition_timeout: float | None = None, readonly: bool = False):
     postgres = configured_postgres(acquisition_timeout=acquisition_timeout)
     if postgres is not None:
         return postgres
     folder = Path(os.getenv("AI_DATA_DIR", "data"))
+    if readonly:
+        db = sqlite3.connect((folder / "knowledge.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        return db
     folder.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(folder / "knowledge.sqlite")
     db.row_factory = sqlite3.Row
@@ -176,8 +184,54 @@ def database(*, acquisition_timeout: float | None = None):
     return db
 
 
+def qualification_scope():
+    flag = os.getenv("AI_PROVIDER_QUALIFICATION_ONLY", "")
+    if flag in ("", "0", "false"):
+        return None
+    prefix = "AI_PROVIDER_QUALIFICATION_"
+    organization, operator, document, digest, models = (
+        os.getenv(prefix + field, "") for field in ("ORG_ID", "OPERATOR_ID", "DOCUMENT_ID", "DOCUMENT_SHA256", "MODELS")
+    )
+    models = sorted(models.split(","))
+    if (flag not in ("1", "true")
+            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", organization)
+            or any(not re.fullmatch(r"[1-9][0-9]{0,17}", identifier) for identifier in (operator, document))
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or len(models) != 2
+            or sum(bool(re.fullmatch(r"gemini/gemini-[a-z0-9][a-z0-9.-]{0,84}", model)) for model in models) != 1
+            or sum(bool(re.fullmatch(r"(?!gemini/|local-)[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,99}", model)) for model in models) != 1):
+        raise HTTPException(503, "Provider qualification is misconfigured")
+    if not local_index() and not set(models).issubset(provider_settings().generation_models):
+        raise HTTPException(503, "Provider qualification models are unavailable")
+    fingerprint = hashlib.sha256(",".join([organization, operator, document, digest, *models]).encode()).hexdigest()
+    return {"owner": f"org-{organization}", "operator": operator, "document": document, "digest": digest,
+            "models": models, "fingerprint": fingerprint, "reindex_key": f"qualification:index:{organization}:{document}:{digest}"}
+
+
+def utc_day():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def reserve_counter(owner, day, amount, limit, error_code):
+    if amount > limit:
+        raise ProviderError(error_code, 429)
+    db = database()
+    try:
+        with db:
+            result = db.execute("""INSERT INTO provider_daily_reservations (owner, day, reserved) VALUES (?, ?, ?)
+                                  ON CONFLICT(owner, day) DO UPDATE SET reserved=provider_daily_reservations.reserved+excluded.reserved
+                                  WHERE provider_daily_reservations.reserved+excluded.reserved <= ?""",
+                                (owner, day, amount, limit))
+            if result.rowcount != 1:
+                raise ProviderError(error_code, 429)
+    finally:
+        db.close()
+
+
 def reserve_provider(path, payload):
     limits = [raw for raw in (os.getenv("AI_PROVIDER_DAILY_MICRO_USD"), provider_budget_header.get()) if raw is not None and raw != ""]
+    if qualification_scope() is not None and not local_index():
+        limits.append("30000")
     if not limits:
         return
     try:
@@ -197,19 +251,7 @@ def reserve_provider(path, payload):
     output_bound = payload.get("max_completion_tokens", 0)
     attempts = 2 if path == "embeddings" else 1
     amount = max(1, (attempts * (input_bound * input_rate + output_bound * output_rate) + 999_999) // 1_000_000)
-    if amount > limit:
-        raise ProviderError("provider_budget_exceeded", 429)
-    db = database()
-    try:
-        with db:
-            result = db.execute("""INSERT INTO provider_daily_reservations (owner, day, reserved) VALUES (?, ?, ?)
-                                  ON CONFLICT(owner, day) DO UPDATE SET reserved=provider_daily_reservations.reserved+excluded.reserved
-                                  WHERE provider_daily_reservations.reserved+excluded.reserved <= ?""",
-                                (owner, datetime.now(timezone.utc).date().isoformat(), amount, limit))
-            if result.rowcount != 1:
-                raise ProviderError("provider_budget_exceeded", 429)
-    finally:
-        db.close()
+    reserve_counter(owner, utc_day(), amount, limit, "provider_budget_exceeded")
 
 
 def provider(path, payload):
@@ -236,12 +278,41 @@ def local_index():
     return provider_settings().mode == "local"
 
 
-def require_provider_permission(owner_id: str, allowed: bool) -> None:
-    if not local_index():
-        consent = allowed if owner_id.startswith("org-") else personal_provider_consent.get()
-        if not consent:
-            raise HTTPException(403, "This workspace has not enabled provider processing")
-        provider_owner.set(owner_id)
+def require_provider_permission(owner_id: str, allowed: bool):
+    if local_index():
+        return None
+    scope = qualification_scope()
+    if scope is not None:
+        if (owner_id != scope["owner"] or not allowed
+                or qualification_headers.get() != (scope["fingerprint"], scope["operator"])):
+            raise HTTPException(403, "Provider qualification access denied")
+    elif qualification_headers.get() != (None, None):
+        raise HTTPException(403, "Provider qualification access denied")
+    consent = allowed if owner_id.startswith("org-") else personal_provider_consent.get()
+    if not consent:
+        raise HTTPException(403, "This workspace has not enabled provider processing")
+    provider_owner.set(owner_id)
+    return scope
+
+
+@app.get("/qualification", dependencies=[Depends(authorize)])
+def qualification_status():
+    scope = qualification_scope()
+    if scope is None:
+        raise HTTPException(404, "Provider qualification is disabled")
+    day = utc_day()
+    chat_key = f"qualification:chat:{scope['owner']}"
+    db = database(readonly=True)
+    try:
+        rows = db.execute("""SELECT owner, reserved FROM provider_daily_reservations
+            WHERE (owner IN (?, ?) AND day=?) OR (owner=? AND day='qualification')""",
+                          (scope["owner"], chat_key, day, scope["reindex_key"])).fetchall()
+    finally:
+        db.close()
+    counts = {row["owner"]: row["reserved"] for row in rows}
+    return {"scope": scope["fingerprint"], "mode": provider_settings().mode, "utc_day": day,
+            "reserved_microusd": counts.get(scope["owner"], 0), "chat_attempts": counts.get(chat_key, 0),
+            "reindex_used": bool(counts.get(scope["reindex_key"], 0))}
 
 
 def embedding_model():
@@ -276,6 +347,7 @@ def release_version() -> dict[str, str]:
 @app.get("/ready", dependencies=[Depends(authorize)])
 def ready(response: Response):
     response.headers["X-Knowledge-Protocol"] = RELEASE_PROTOCOL
+    qualification_scope()
     try:
         db = database(acquisition_timeout=1)
         try:
@@ -364,8 +436,11 @@ def spreadsheet_analysis(file: UploadFile = File(...),
 @app.post("/documents", dependencies=[Depends(authorize)])
 def ingest(owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(...), file: UploadFile = File(...),
            x_allow_provider: bool = Header(default=False),
+           x_qualification_reindex: bool = Header(default=False),
            generation: Annotated[int, Form(ge=0, le=9_223_372_036_854_775_807)] = 0):
-    require_provider_permission(owner_id, x_allow_provider)
+    scope = require_provider_permission(owner_id, x_allow_provider)
+    if scope is not None and (not x_qualification_reindex or document_id != scope["document"] or generation == 0):
+        raise HTTPException(403, "Provider qualification document denied")
     started = time.monotonic()
     data = file.file.read(10 * 1024 * 1024 + 1)
     if len(data) > 10 * 1024 * 1024:
@@ -377,6 +452,10 @@ def ingest(owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(
     except ScannerUnavailable as exc:
         raise HTTPException(503, str(exc), headers={"X-Index-Error": "document_parse_failed"}) from exc
     digest = hashlib.sha256(data).hexdigest()
+    if scope is not None:
+        if not secrets.compare_digest(digest, scope["digest"]):
+            raise HTTPException(403, "Provider qualification document denied")
+        reserve_counter(scope["reindex_key"], "qualification", 1, 1, "provider_budget_exceeded")
     signature_fields = ["structure-v2", embedding_model(), provider_settings().openai_url,
                         Path(file.filename or "").suffix.lower(),
                         os.getenv("OCR_TESSERACT", ""), os.getenv("OCR_PDFTOPPM", ""), os.getenv("OCR_LANGUAGES", "eng+ara"),
@@ -479,6 +558,8 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
 
 @app.delete("/documents/{owner_id}/{document_id}", status_code=204, dependencies=[Depends(authorize)])
 def remove(owner_id: OwnerNamespace, document_id: Identifier):
+    if not local_index() and qualification_scope() is not None:
+        raise HTTPException(403, "Document deletion is disabled during provider qualification")
     db = database()
     try:
         with db:
@@ -563,7 +644,8 @@ def search_passages(request: PassageSearchRequest, x_allow_provider: bool = Head
     if semantic:
         if local_index():
             raise HTTPException(422, "Semantic search requires provider-mode embeddings")
-        require_provider_permission(request.owner_id, x_allow_provider)
+        if require_provider_permission(request.owner_id, x_allow_provider) is not None:
+            raise HTTPException(403, "Semantic search is disabled during provider qualification")
     bound = 1200 if semantic else 3000
     identifiers = ",".join("?" for _ in request.document_ids)
     fields = "document, position, source, content" + (", vector" if semantic else "")
@@ -849,7 +931,11 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         return direct(routing_reply(request.question, "documents"), "documents_required")
     if not general and route.document_position and route.document_position > len(request.document_ids):
         return direct(routing_reply(request.question, "reference"), "clarification")
-    require_provider_permission(request.owner_id, x_allow_provider)
+    scope = require_provider_permission(request.owner_id, x_allow_provider)
+    if scope is not None:
+        if request.document_ids not in ([], [scope["document"]]):
+            raise HTTPException(403, "Provider qualification document denied")
+        request = request.model_copy(update={"history": []})
     organization = request.owner_id.startswith("org-") and not local_index()
     settings = provider_settings()
     pinned = x_required_model if organization else None
@@ -857,6 +943,8 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         available = (LOCAL_MODEL,)
     else:
         available = settings.generation_models
+        if scope is not None:
+            available = tuple(model for model in available if model in scope["models"])
         if organization and (restricted := allowed_models_header.get()) is not None:
             approved = set(restricted.split(","))
             available = tuple(model for model in available if model in approved)
@@ -867,14 +955,21 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         if streaming:
             raise ProviderError("provider_model_unavailable", 422)
         raise HTTPException(422, "The selected model is unavailable")
+    if scope is not None:
+        reserve_counter(f"qualification:chat:{scope['owner']}", utc_day(), 1, 4, "provider_budget_exceeded")
     if general:
         route = Route(Intent.CONVERSATION, "general_provider")
         return general_answer(request, settings, model, routed, streaming)
     db = database()
     try:
         placeholders = ",".join("?" for _ in request.document_ids)
-        rows = db.execute(f"SELECT * FROM chunks WHERE owner=? AND document IN ({placeholders}) AND model=? AND {PUBLISHED_CHUNK} ORDER BY document, position",
-                          [request.owner_id, *request.document_ids, embedding_model()]).fetchall()
+        digest_filter = "" if scope is None else """AND EXISTS (
+            SELECT 1 FROM indexed_documents i WHERE i.owner=chunks.owner AND i.document=chunks.document AND i.digest=?)"""
+        parameters = [request.owner_id, *request.document_ids, embedding_model()]
+        if scope is not None:
+            parameters.append(scope["digest"])
+        rows = db.execute(f"""SELECT * FROM chunks WHERE owner=? AND document IN ({placeholders})
+                          AND model=? AND {PUBLISHED_CHUNK} {digest_filter} ORDER BY document, position""", parameters).fetchall()
     finally:
         db.close()
     missing = sorted(set(request.document_ids) - {row["document"] for row in rows})

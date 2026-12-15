@@ -30,6 +30,115 @@ class KnowledgeApiTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_qualification_only_attests_current_operator_and_approved_scope(): void
+    {
+        $operator = User::factory()->create();
+        $member = User::factory()->create();
+        Sanctum::actingAs($operator);
+        $organization = $this->postJson('/api/organizations', ['name' => 'Synthetic qualification'])->assertCreated()->json('id');
+        $other = $this->postJson('/api/organizations', ['name' => 'Other synthetic workspace'])->assertCreated()->json('id');
+        $this->postJson('/api/organizations/'.$organization.'/members', ['user_id' => $member->id, 'role' => 'member'])->assertNoContent();
+        $models = ['gpt-4.1-mini', 'gemini/gemini-3.1-flash-lite'];
+        sort($models, SORT_STRING);
+        DB::table('organizations')->whereIn('id', [$organization, $other])->update([
+            'allows_provider_processing' => true, 'provider_daily_budget_microusd' => 30000,
+            'daily_chat_limit' => 4, 'provider_allowed_models' => json_encode($models),
+        ]);
+        $operator->forceFill(['allows_provider_processing' => true])->save();
+        $digest = hash('sha256', 'Synthetic qualification fixture.');
+        $doc = Document::create(['user_id' => $operator->id, 'organization_id' => $organization,
+            'name' => 'synthetic.txt', 'path' => 'synthetic.txt', 'sha256' => $digest, 'status' => 'ready']);
+        $wrong = Document::create(['user_id' => $operator->id, 'organization_id' => $organization,
+            'name' => 'other.txt', 'path' => 'other.txt', 'status' => 'ready']);
+        config(['ai.qualification' => ['only' => true, 'organization' => $organization, 'operator' => $operator->id,
+            'document' => $doc->id, 'sha256' => $digest, 'models' => implode(',', $models)]]);
+        $fingerprint = hash('sha256', implode(',', [$organization, $operator->id, $doc->id, $digest, ...$models]));
+        $remoteScope = $fingerprint;
+        Http::fake([
+            '*/qualification' => function () use (&$remoteScope) {
+                return Http::response(['scope' => $remoteScope, 'mode' => 'provider', 'reindex_used' => false]);
+            },
+            '*/chat' => Http::response(['answer' => 'Synthetic answer.', 'model' => 'gpt-4.1-mini', 'sources' => []]),
+        ]);
+        $headers = ['X-Organization-Id' => $organization, 'X-Qualification-Scope' => $fingerprint,
+            'X-Qualification-Operator' => (string) $operator->id];
+        $question = ['question' => 'Draft a synthetic introduction.', 'document_ids' => []];
+        $ai = app(AiService::class);
+        foreach ([(string) $operator->id, 'org-'.$other] as $workspace) {
+            $this->assertSame('false', $ai->providerPolicy($workspace, $operator->id)['X-Allow-Provider']);
+        }
+        Sanctum::actingAs($member);
+        $this->postJson('/api/chat', $question, $headers)->assertOk();
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/chat')
+            && $request->hasHeader('X-Allow-Provider', 'false') && ! $request->hasHeader('X-Qualification-Operator'));
+        Sanctum::actingAs($operator);
+        $this->assertSame('false', $ai->providerPolicy('org-'.$organization, $operator->id, [$wrong->id])['X-Allow-Provider']);
+        $this->postJson('/api/chat', $question, $headers)->assertOk();
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/chat')
+            && $request->hasHeader('X-Qualification-Scope', $fingerprint)
+            && $request->hasHeader('X-Qualification-Operator', (string) $operator->id));
+        $this->postJson('/api/documents', ['supersedes_id' => $doc->id], $headers)->assertForbidden();
+        $this->postJson('/api/documents', [], $headers)->assertForbidden();
+        $this->putJson('/api/user/provider-policy', ['allows_provider_processing' => true])->assertForbidden();
+        $this->putJson('/api/organizations/'.$organization.'/limits', ['daily_chat_limit' => 9])->assertForbidden();
+        $this->deleteJson('/api/organizations/'.$organization.'/members/'.$member->id, [], $headers)->assertForbidden();
+        $this->putJson('/api/organizations/'.$organization.'/provider-policy', [
+            'allows_provider_processing' => true, 'provider_daily_budget_microusd' => 100000,
+        ])->assertForbidden();
+        $this->putJson('/api/organizations/'.$organization.'/provider-policy', [
+            'allows_provider_processing' => true, 'provider_daily_budget_microusd' => null,
+        ])->assertForbidden();
+        $this->postJson('/api/documents/'.$wrong->id.'/retry', [], $headers)->assertForbidden();
+        $doc->update(['sha256' => str_repeat('0', 64)]);
+        $this->postJson('/api/documents/'.$doc->id.'/retry', [], $headers)->assertForbidden();
+        $this->assertSame('false', $ai->providerPolicy('org-'.$organization, $operator->id, [$doc->id])['X-Allow-Provider']);
+        $remoteScope = 'unmatched';
+        $before = Http::recorded()->count();
+        $this->postJson('/api/chat', $question, $headers)->assertServiceUnavailable();
+        Http::assertSentCount($before + 1);
+        config(['ai.qualification.sha256' => null]);
+        $this->postJson('/api/chat', $question, $headers)->assertServiceUnavailable();
+    }
+
+    public function test_qualification_does_not_attest_jobs_queued_before_the_approved_retry(): void
+    {
+        Storage::fake('local');
+        $operator = User::factory()->create();
+        Sanctum::actingAs($operator);
+        $organization = $this->postJson('/api/organizations', ['name' => 'Synthetic qualification'])->assertCreated()->json('id');
+        $models = ['gemini/gemini-3.1-flash-lite', 'gpt-4.1-mini'];
+        DB::table('organizations')->where('id', $organization)->update([
+            'allows_provider_processing' => true, 'provider_daily_budget_microusd' => 30000,
+            'daily_chat_limit' => 4, 'provider_allowed_models' => json_encode($models),
+        ]);
+        $content = 'Synthetic qualification fixture.';
+        $digest = hash('sha256', $content);
+        Storage::disk('local')->put('synthetic.txt', $content);
+        $doc = Document::create(['user_id' => $operator->id, 'organization_id' => $organization,
+            'name' => 'synthetic.txt', 'path' => 'synthetic.txt', 'sha256' => $digest, 'status' => 'pending']);
+        config(['ai.qualification' => ['only' => true, 'organization' => $organization, 'operator' => $operator->id,
+            'document' => $doc->id, 'sha256' => $digest, 'models' => implode(',', $models)]]);
+        $scope = hash('sha256', implode(',', [$organization, $operator->id, $doc->id, $digest, ...$models]));
+        Http::fake([
+            '*/documents' => Http::response([], 403),
+            '*/qualification' => Http::response(['scope' => $scope, 'mode' => 'local', 'utc_day' => '2026-12-15',
+                'reserved_microusd' => 0, 'chat_attempts' => 0, 'reindex_used' => false]),
+        ]);
+        try {
+            (new IndexDocument($doc->id, 0, $operator->id))->handle(app(AiService::class));
+            $this->fail('An unmarked job must be denied provider processing.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Document indexing failed.', $error->getMessage());
+        }
+        Http::assertSent(fn ($request) => $request->hasHeader('X-Allow-Provider', 'false')
+            && ! $request->hasHeader('X-Qualification-Reindex'));
+        $this->assertSame('failed', $doc->fresh()->status);
+        $this->artisan('providers:qualification-inventory')
+            ->expectsOutputToContain('"sha256_matches": true')
+            ->expectsOutputToContain('"remaining_chat_attempts": 4')
+            ->assertSuccessful();
+    }
+
     public function test_personal_provider_policy_uses_current_authenticated_consent_and_budget(): void
     {
         $user = User::factory()->create();

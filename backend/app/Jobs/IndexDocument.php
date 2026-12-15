@@ -30,12 +30,15 @@ class IndexDocument implements ShouldQueue
 
     public ?int $actorId = null;
 
+    public bool $qualificationReindex = false;
+
     private const INVALID_RESULT = 'Invalid indexing result.';
 
-    public function __construct(public int $documentId, int $generation = 0, ?int $actorId = null)
+    public function __construct(public int $documentId, int $generation = 0, ?int $actorId = null, bool $qualificationReindex = false)
     {
         $this->generation = $generation;
         $this->actorId = $actorId;
+        $this->qualificationReindex = $qualificationReindex;
     }
 
     public function handle(AiService $ai): void
@@ -54,7 +57,7 @@ class IndexDocument implements ShouldQueue
             $workspace = new Workspace($this->actorId ?? $document->user_id, $document->organization_id);
             $workspace->authorize(write: true);
             abort_unless($workspace->documents()->whereKey($document->id)->exists(), 404);
-            $result = $ai->ingest($document, $this->actorId !== null);
+            $result = $ai->ingest($document, $this->actorId, $this->qualificationReindex);
             if (! is_int($result['chunks'] ?? null) || $result['chunks'] < 1 || $result['chunks'] > 500) {
                 throw new RuntimeException(self::INVALID_RESULT);
             }

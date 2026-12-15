@@ -1,3 +1,11 @@
+x-provider-qualification: &provider-qualification
+  AI_PROVIDER_QUALIFICATION_ONLY: ${AI_PROVIDER_QUALIFICATION_ONLY:-false}
+  AI_PROVIDER_QUALIFICATION_ORG_ID: ${AI_PROVIDER_QUALIFICATION_ORG_ID:-}
+  AI_PROVIDER_QUALIFICATION_OPERATOR_ID: ${AI_PROVIDER_QUALIFICATION_OPERATOR_ID:-}
+  AI_PROVIDER_QUALIFICATION_DOCUMENT_ID: ${AI_PROVIDER_QUALIFICATION_DOCUMENT_ID:-}
+  AI_PROVIDER_QUALIFICATION_DOCUMENT_SHA256: ${AI_PROVIDER_QUALIFICATION_DOCUMENT_SHA256:-}
+  AI_PROVIDER_QUALIFICATION_MODELS: ${AI_PROVIDER_QUALIFICATION_MODELS:-}
+
 services:
   database:
     image: postgres:17
@@ -40,6 +48,7 @@ services:
   ai:
     build: ./ai-service
     environment:
+      <<: *provider-qualification
       RELEASE_REVISION: ${RELEASE_REVISION:-}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Set AI_SERVICE_TOKEN in .env}
       AI_MODE: ${AI_MODE:-local}
@@ -88,6 +97,7 @@ services:
   api:
     build: ./backend
     environment: &api-env
+      <<: *provider-qualification
       RELEASE_REVISION: ${RELEASE_REVISION:-}
       APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
       APP_ENV: production

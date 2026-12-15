@@ -8,6 +8,7 @@ use App\Models\Organization;
 use App\Services\AiService;
 use App\Services\DocumentStorage;
 use App\Services\DocumentStorageException;
+use App\Services\ProviderQualification;
 use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Database\Eloquent\Collection;
@@ -533,18 +534,27 @@ class DocumentController extends Controller
         return response()->noContent();
     }
 
-    public function retry(Request $request, int $document)
+    public function retry(Request $request, int $document, ProviderQualification $qualification, AiService $ai)
     {
         $workspace = Workspace::from($request);
         $workspace->documents()->findOrFail($document);
         $workspace->authorize(write: true);
+        $qualification->authorizeReindex($workspace, $document);
 
-        return Cache::lock('document-edit:'.$document, 60)->get(function () use ($workspace, $document) {
-            return DB::transaction(function () use ($workspace, $document) {
+        return Cache::lock('document-edit:'.$document, 60)->get(function () use ($workspace, $document, $qualification, $ai) {
+            if ($qualification->enabled()) {
+                $policy = $ai->providerPolicy($workspace->indexOwner(), $workspace->userId, [$document]);
+                abort_unless(isset($policy['X-Qualification-Scope']), 403);
+                $status = $ai->qualificationStatus();
+                abort_unless(($status['mode'] ?? null) === 'provider' && ($status['reindex_used'] ?? null) === false, 409);
+            }
+
+            return DB::transaction(function () use ($workspace, $document, $qualification) {
                 $workspace->authorize(write: true, lock: true);
                 $family = $workspace->documents()->findOrFail($document)->lockFamily();
                 $owned = $family->find($document);
                 abort_unless($owned, 404);
+                $qualification->authorizeReindex($workspace, $document);
                 abort_unless(in_array($owned->status, ['ready', 'failed'], true), 409, 'Wait for indexing to finish.');
                 if (! $this->storage->exists($owned)) {
                     $error = new DocumentStorageException('original_missing');
@@ -557,7 +567,7 @@ class DocumentController extends Controller
                 }
                 $owned->update(['status' => 'pending', 'error' => null, 'index_started_at' => null,
                     'index_generation' => $owned->index_generation + 1]);
-                IndexDocument::dispatch($owned->id, $owned->index_generation, $workspace->userId)->afterCommit();
+                IndexDocument::dispatch($owned->id, $owned->index_generation, $workspace->userId, $qualification->enabled())->afterCommit();
 
                 return response()->json($owned->fresh(), 202);
             });

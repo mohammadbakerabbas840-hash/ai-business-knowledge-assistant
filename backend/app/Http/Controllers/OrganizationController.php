@@ -6,6 +6,7 @@ use App\Models\Conversation;
 use App\Models\Organization;
 use App\Models\User;
 use App\Services\AiService;
+use App\Services\ProviderQualification;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
@@ -62,7 +63,7 @@ class OrganizationController extends Controller
         return response()->json(['daily_chat_limit' => $workspace->daily_chat_limit]);
     }
 
-    public function updateProviderPolicy(Request $request, string $organization, AiService $ai): JsonResponse
+    public function updateProviderPolicy(Request $request, string $organization, AiService $ai, ProviderQualification $qualification): JsonResponse
     {
         $workspace = $this->owned($request, $organization);
         $data = $request->validate([
@@ -79,7 +80,18 @@ class OrganizationController extends Controller
         }
         abort_if($model !== null && $allowed !== null && ! in_array($model, $allowed, true), 422, 'Choose a configured provider model.');
         $added = array_diff(array_filter([$model, ...($allowed ?? [])]), array_filter([$workspace->provider_model, ...($workspace->provider_allowed_models ?? [])]));
-        if ($added !== []) {
+        if ($qualification->enabled()) {
+            $scope = $qualification->scope();
+            abort_unless($organization === $scope['organization'] && (string) $request->user()->id === $scope['operator'], 403);
+            $models = $allowed ?? [];
+            sort($models, SORT_STRING);
+            $disableOnly = $data === ['allows_provider_processing' => false];
+            $budget = array_key_exists('provider_daily_budget_microusd', $data)
+                ? $data['provider_daily_budget_microusd'] : $workspace->provider_daily_budget_microusd;
+            abort_unless($disableOnly || ($model === null && $models === $scope['models']
+                && (int) $budget === 30000
+                && (int) $workspace->daily_chat_limit === 4), 403, 'Provider qualification settings are locked.');
+        } elseif ($added !== []) {
             try {
                 $models = array_column($ai->models(), 'id');
             } catch (ConnectionException|RequestException) {

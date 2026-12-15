@@ -156,11 +156,11 @@ class ChatController extends Controller
     public function store(Request $request, AiService $ai, WorkspaceUsage $usage): JsonResponse
     {
         [$workspace, $data, $conversation, $generations, $history] = $this->prepare($request, false);
-        $initialPolicy = $ai->providerPolicy($workspace->indexOwner());
+        $initialPolicy = $ai->providerPolicy($workspace->indexOwner(), $workspace->userId, $data['document_ids'], $data['model'] ?? null);
         $usage->reserve($workspace);
         $start = hrtime(true);
         try {
-            $answer = $ai->chat($workspace->indexOwner(), $data['document_ids'], $data['question'], $data['model'] ?? null, $history);
+            $answer = $ai->chat($workspace->indexOwner(), $data['document_ids'], $data['question'], $data['model'] ?? null, $history, $workspace->userId);
         } catch (RequestException $error) {
             $usage->record($workspace, $this->elapsed($start), null);
             if ($error->response->status() === 429 && $error->response->header('X-Provider-Error') === 'provider_budget_exceeded') {
@@ -183,7 +183,7 @@ class ChatController extends Controller
         $usage->record($workspace, $latency, $answer);
         Log::info('knowledge.answer_received', ['latency_ms' => $latency, 'document_count' => count($generations)]);
         $answer['latency_ms'] = $latency;
-        abort_unless($initialPolicy === $ai->providerPolicy($workspace->indexOwner()), 409);
+        abort_unless($initialPolicy === $ai->providerPolicy($workspace->indexOwner(), $workspace->userId, $data['document_ids'], $data['model'] ?? null), 409);
 
         return response()->json($this->saveTurn($workspace, $data, $conversation, $answer, $generations));
     }
@@ -196,7 +196,7 @@ class ChatController extends Controller
             ...($target === null ? [] : [$generations]),
         ], JSON_THROW_ON_ERROR));
         $credential = $request->user()->currentAccessToken();
-        $policy = fn () => $ai->providerPolicy($workspace->indexOwner());
+        $policy = fn () => $ai->providerPolicy($workspace->indexOwner(), $workspace->userId, $data['document_ids'], $data['model'] ?? null);
         $initialPolicy = $policy();
         $requestId = $request->attributes->get('request_id');
         $authorize = function () use ($workspace, $data, $conversation, $credential, $policy, $initialPolicy, $generations): void {
@@ -261,7 +261,7 @@ class ChatController extends Controller
                     return;
                 }
                 $phase = 'reading_upstream';
-                foreach ($ai->streamChat($workspace->indexOwner(), $data['document_ids'], $data['question'], $data['model'] ?? null, $history) as $event) {
+                foreach ($ai->streamChat($workspace->indexOwner(), $data['document_ids'], $data['question'], $data['model'] ?? null, $history, $workspace->userId) as $event) {
                     if (connection_aborted()) {
                         $outcome = 'client_disconnect';
 

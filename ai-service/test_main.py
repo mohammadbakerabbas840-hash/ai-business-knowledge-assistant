@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import io
 import sqlite3
@@ -43,6 +44,89 @@ def test_personal_provider_consent_cannot_be_replaced_with_organization_flag(cli
                        files={"file": ("policy.txt", b"Synthetic business document.")}).status_code == 403
     with client.stream("POST", "/chat/stream", headers=headers, json=question) as response:
         assert any(event.get("status") == 403 for event in map(json.loads, response.iter_lines()))
+
+
+def test_provider_qualification_isolates_actor_model_document_and_attempts(client, monkeypatch):
+    organization = "019c6d1e-1f20-7a00-8000-000000000001"
+    tenant = "org-" + organization
+    plain = b"Annual leave is 20 days."
+    gemini = "gemini/gemini-3.1-flash-lite"
+    for name, value in {
+        "ONLY": "true", "ORG_ID": organization, "OPERATOR_ID": "9", "DOCUMENT_ID": "1",
+        "DOCUMENT_SHA256": hashlib.sha256(plain).hexdigest(), "MODELS": f"gpt-4.1-mini,{gemini}",
+    }.items():
+        monkeypatch.setenv("AI_PROVIDER_QUALIFICATION_" + name, value)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-gemini")
+    main.provider_settings.cache_clear()
+    scope = main.qualification_scope()
+    with monkeypatch.context() as limits:
+        limits.setenv("AI_PROVIDER_DAILY_MICRO_USD", "1000000")
+        limits.setenv("AI_PROVIDER_RATES", '{"gpt-4.1-mini":[0,30000000]}')
+        token = main.provider_owner.set(tenant)
+        try:
+            with pytest.raises(main.ProviderError) as error:
+                main.reserve_provider("chat/completions", {"model": "gpt-4.1-mini", "max_completion_tokens": 1200})
+            assert error.value.status_code == 429
+        finally:
+            main.provider_owner.reset(token)
+    headers = {"X-Allow-Provider": "true", "X-Qualification-Operator": "9", "X-Qualification-Scope": scope["fingerprint"]}
+    calls = []
+
+    def generate(_settings, _path, payload):
+        calls.append(payload["model"])
+        assert json.loads(payload["messages"][1]["content"])["previous_turns"] == []
+        return {"choices": [{"message": {"content": "Synthetic answer."}}]}
+
+    async def stream(_settings, payload):
+        calls.append(payload["model"])
+        claim = model_claims(plain.decode(), 1, plain.decode())
+        yield claim["choices"][0]["message"]["content"], None
+        yield "", {"total_tokens": 8}
+
+    monkeypatch.setattr(main, "call_provider", generate)
+    monkeypatch.setattr(main, "stream_provider", stream)
+    general = {"owner_id": tenant, "document_ids": [], "question": "Draft a synthetic business introduction."}
+    grounded = {**general, "document_ids": ["1"], "question": "How much annual leave is offered?"}
+    for rejected in ({**general, "owner_id": "9"}, {**general, "owner_id": tenant[:-1] + "2"},
+                     {**grounded, "document_ids": ["2"]}):
+        assert client.post("/chat", headers=headers, json=rejected).status_code == 403
+    assert client.post("/chat", headers={**headers, "X-Qualification-Operator": "10"}, json=general).status_code == 403
+    assert client.post("/chat", headers={**headers, "X-Service-Token": "invalid"}, json=general).status_code == 401
+    assert client.post("/chat", headers=headers, json={**general, "model": "unapproved"}).status_code == 422
+    assert client.post("/search/passages", headers=headers, json={
+        "owner_id": tenant, "document_ids": ["1"], "query": "annual leave", "mode": "hybrid",
+    }).status_code == 403
+    assert calls == []
+    data = {"owner_id": tenant, "document_id": "1", "generation": 1}
+    assert client.post("/documents", headers=headers, data=data, files={"file": ("fixture.txt", b"Different")}).status_code == 403
+    reindex = {**headers, "X-Qualification-Reindex": "true"}
+    assert client.post("/documents", headers=reindex, data=data, files={"file": ("fixture.txt", b"Different")}).status_code == 403
+    assert client.post("/documents", headers=reindex, data=data, files={"file": ("fixture.txt", plain)}).status_code == 200
+    assert client.post("/documents", headers=reindex, data=data, files={"file": ("fixture.txt", plain)}).status_code == 429
+    history = [{"role": "user", "content": "Do not forward this previous turn."}]
+    for model in ("gpt-4.1-mini", gemini):
+        result = client.post("/chat", headers=headers, json={**general, "model": model, "history": history})
+        assert result.status_code == 200, result.text
+        with client.stream("POST", "/chat/stream", headers=headers, json={**grounded, "model": model}) as result:
+            assert result.status_code == 200
+            final = list(map(json.loads, result.iter_lines()))[-1]
+            assert final["type"] == "final"
+            assert final["sources"][0]["excerpt"] == plain.decode()
+    assert client.post("/chat", headers=headers, json=general).status_code == 429
+    status = client.get("/qualification").json()
+    assert status["reindex_used"] is True and status["chat_attempts"] == 4
+    assert 0 < status["reserved_microusd"] <= 30000
+    assert calls == ["gpt-4.1-mini", "gpt-4.1-mini", gemini, gemini]
+
+
+def test_provider_qualification_fails_closed_and_preserves_local_mode(client, monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER_QUALIFICATION_ONLY", "true")
+    monkeypatch.setattr(main, "call_provider", lambda *_: pytest.fail("Invalid qualification reached a provider"))
+    question = {"owner_id": "1", "document_ids": [], "question": "Draft a business introduction."}
+    assert client.post("/chat", json=question).status_code == 503
+    monkeypatch.setenv("AI_MODE", "local")
+    main.provider_settings.cache_clear()
+    assert client.post("/chat", json=question).json()["model"] == "local-router"
 
 
 def test_budget_reservation_is_atomic_and_never_refunded_on_incomplete_usage(client, monkeypatch):
