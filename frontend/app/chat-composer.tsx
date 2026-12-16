@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import type { FeatureCopyKey } from './interface-feature-copy';
-import { modelProvider, type Model, type ModelProvider } from './chat-models';
+import { modelProvider, type ModelPickerEntry } from './chat-models';
 import { useFeatureCopy } from './interface-language';
 
 type Translate = (key: FeatureCopyKey) => string;
@@ -20,7 +20,7 @@ export function FileMark({ name }: { name: string }) {
 }
 
 type ComposerModels = {
-  options: Model[]; value: string; unavailable: boolean; defaultLabel: string; status?: string;
+  options: ModelPickerEntry[]; value: string; unavailable: boolean; defaultLabel: string; status?: string;
   onChange: (value: string) => void; onRetry?: () => void;
 };
 
@@ -35,7 +35,10 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
   const picker = useRef<HTMLInputElement>(null);
   const { number } = useFeatureCopy();
   const [dragging, setDragging] = useState(false);
-  const providerLabels: Record<ModelProvider, string> = { openai: t('OpenAI'), gemini: t('Google Gemini'), local: t('Local models') };
+  const modelGroups = [
+    { label: t('Local models'), options: models.options.filter(model => modelProvider(model.id) === 'local') },
+    { label: t('External models'), options: models.options.filter(model => modelProvider(model.id) !== 'local') },
+  ];
   const providerIcon = models.value && !models.unavailable ? { openai: '✳', gemini: '✦', local: '▤' }[modelProvider(models.value)] : '◇';
   useEffect(() => {
     const element = input.current;
@@ -93,16 +96,17 @@ export function ChatComposer({ question, input, attachButton, busy, streaming, b
         <label className="composerModel">
           <span className="visuallyHidden">{t('Model')}</span>
           <span className="navIcon" aria-hidden="true" data-icon={providerIcon} />
-          <select dir="auto" value={models.value} onChange={event => models.onChange(event.currentTarget.value)}
+          <select dir="auto" value={models.value} onChange={event => {
+            const value = event.currentTarget.value;
+            if (!value || models.options.some(model => model.id === value && model.available)) models.onChange(value);
+          }}
             disabled={streaming} aria-describedby={models.status ? 'composer-model-status' : undefined}>
             <option value="">{models.defaultLabel}</option>
-            {models.unavailable && <option value={models.value} disabled>{models.value} · {t('Unavailable')}</option>}
-            {Object.entries(providerLabels).map(([provider, name]) => {
-              const options = models.options.filter(model => modelProvider(model.id) === provider);
-              return options.length > 0 && <optgroup key={provider} label={name}>
-                {options.map(model => <option key={model.id} value={model.id}>{model.id === 'local-excerpts' ? t('Local excerpts') : model.label}</option>)}
-              </optgroup>;
-            })}
+            {modelGroups.map(({ label, options }) => options.length > 0 && <optgroup key={label} label={label}>
+              {options.map(model => <option key={model.id} value={model.id} dir="auto" disabled={!model.available}>
+                {model.id === 'local-excerpts' ? t('Local excerpts') : model.label}{!model.available && ' · ' + t('Unavailable')}
+              </option>)}
+            </optgroup>)}
           </select>
         </label>
       {streaming ? <button className="primary" type="button" onClick={onStop}>{t('Stop generation')}</button>

@@ -713,7 +713,7 @@ try {
     await navigate('Home');
     if (!probeOldModelCatalog) {
       await waitFor(`document.getElementById('composer-model-status')?.textContent.includes('disabled for this workspace')`, 'Personal provider processing was not denied by default');
-      assert.deepEqual(await evaluate(`Array.from((${selector}).options, option => option.value)`), ['']);
+      assert.deepEqual(await evaluate(`Array.from((${selector}).options).filter(option => !option.disabled).map(option => option.value)`), ['']);
       await clickControl("document.querySelector('.profileMenu summary bdi').closest('summary')");
       const consentForm = "document.querySelector('.profileMenu[open] form')";
       await clickControl(`${consentForm}.querySelector('input[name=allow_provider]')`);
@@ -721,7 +721,8 @@ try {
     }
     await waitFor(`(${selector})?.options.length === 3`, 'Configured model groups were not rendered');
     if (!probeOldModelCatalog) await clickControl("document.querySelector('.profileMenu[open] summary')");
-    assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('optgroup'), group => group.label)`), ['OpenAI', 'Google Gemini']);
+    assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('optgroup'), group => group.label)`),
+      probeOldModelCatalog ? ['OpenAI', 'Google Gemini'] : ['External models']);
     assert.equal(await evaluate(`(${selector}).selectedOptions[0].textContent`), 'Default model');
     await choose('gemini/gemini-3.1-flash-lite');
     await send('Page.reload');
@@ -761,13 +762,14 @@ try {
       const retry = `[...document.querySelectorAll('.composerModelStatus button')].find(button => button.textContent === 'Retry loading models')`;
       await waitFor(`Boolean(${retry})`, 'A failed model request had no recovery action');
       await clickControl(selector);
-      await waitFor(`(${selector}).matches(':open')`, 'Default-only selector did not open on catalog failure');
+      await waitFor(`(${selector}).matches(':open')`, 'Selector did not open on catalog failure');
       await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
       await waitFor(`!(${selector}).matches(':open')`, 'Escape did not dismiss the selector');
       for (const body of [[], { data: [{ id: 'invalid-envelope' }] }]) {
         modelFixture.catalogFailure = { status: 200, body };
         await clickControl(retry);
-        await waitFor(`Boolean(${retry}) && (${selector}).options.length === 1`, 'An unusable catalog did not retain retry');
+        await waitFor(`Boolean(${retry}) && [...(${selector}).options].filter(option => !option.disabled).length === 1`,
+          'An unusable catalog did not retain retry and Default as its only enabled option');
       }
       modelFixture.catalogFailure = null;
       await clickControl(retry);
@@ -791,7 +793,7 @@ try {
       })()`);
       await workspace(fixture.organization);
       await waitFor(`document.getElementById('composer-model-status')?.textContent.includes('disabled for this workspace')`, 'Organization policy was not shown');
-      assert.deepEqual(await evaluate(`Array.from((${selector}).options, option => option.value)`), ['']);
+      assert.deepEqual(await evaluate(`Array.from((${selector}).options).filter(option => !option.disabled).map(option => option.value)`), ['']);
       await workspace('');
       await waitFor(`(${selector})?.value === 'gemini/gemini-3.1-flash-lite'`, 'Switching to the personal workspace lost its model preference');
       await choose('');
@@ -815,6 +817,15 @@ try {
     if (!probeOldModelCatalog) {
       await choose('gpt-4.1-mini');
       await choose('');
+      modelFixture.catalogFailure = { status: 200, body: [{ id: 'local-excerpts', label: 'Local excerpts' }] };
+      await send('Page.reload');
+      await waitFor(`document.documentElement.dir === 'rtl' && (${selector})?.options.length === 4`, 'Arabic local-mode catalog not shown');
+      assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('optgroup'), group => group.label)`),
+        ['النماذج المحلية', 'النماذج الخارجية']);
+      assert.deepEqual(await evaluate(`Array.from((${selector}).querySelectorAll('option:disabled'), option => option.value)`),
+        ['gpt-4.1-mini', 'gemini/gemini-3.1-flash-lite']);
+      assert.equal(await evaluate(`document.getElementById('composer-model-status').textContent`), 'النماذج الخارجية غير متاحة في الوضع المحلي.');
+      await choose('local-excerpts');
     }
     assert.equal(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
     console.log(JSON.stringify({ modelFixtures: true, providerGroups: true, homeToChatSelection: true, streamPayloads: true,

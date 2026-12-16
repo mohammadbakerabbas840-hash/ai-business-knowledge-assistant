@@ -16,7 +16,7 @@ import { BusinessReports, type ReportDraft, type ReportSummary } from './busines
 import { WorkspaceSearch, type SearchKind, type SearchRequest, type SearchResults } from './workspace-search';
 import { WorkspaceNavigation, type WorkspaceView } from './workspace-navigation';
 import { ChatComposer, FileMark, SourcePicker, supportedFiles, type ChatAttachment } from './chat-composer';
-import { chatModelOptions, modelProvider, parseChatModels, type Model } from './chat-models';
+import { chatModelOptions, chatModelPickerEntries, modelProvider, parseChatModels, type Model } from './chat-models';
 import { AnswerContent } from './answer-content';
 import { CommandPalette, type PaletteAction } from './command-palette';
 import { interfaceCopy, interfaceFormattingLocale, interfaceLocale, type InterfaceLocale } from './interface-copy';
@@ -875,18 +875,25 @@ export default function Workspace() {
   const providerConsentBlocked = providerModels.length > 0 && !providerAllowed;
   const selectableModels = chatModelOptions(catalog, { allowed: providerAllowed, pinned: current?.provider_model, allowlist: current?.provider_allowed_models })
     .filter(option => option.id !== unavailableModel);
+  const modelPickerEntries = chatModelPickerEntries(catalog, selectableModels, {
+    selected: model, pinned: current?.provider_model, allowlist: current?.provider_allowed_models,
+  });
   const selectedModel = selectableModels.some(option => option.id === model) ? model : '';
   const noApprovedModel = providerAllowed && providerModels.length > 0 && selectableModels.length === 0;
   const modelChoiceBlocked = (model !== '' && !selectedModel) || noApprovedModel;
   const pinnedModel = current?.provider_model && providerModels.length > 0 && current.allows_provider_processing
-    ? selectableModels.find(option => option.id === current.provider_model) : undefined;
+    ? modelPickerEntries.find(option => option.id === current.provider_model && option.available) : undefined;
   const defaultModelLabel = pinnedModel ? t('Default model') + ' · ' + pinnedModel.label : t('Default model');
   const catalogUnavailable = models !== null && catalog.length === 0;
   const modelStatus = models === null ? t('Loading models…') : catalogUnavailable ? t('No models could be loaded. Retry loading models or choose Default.')
     : noApprovedModel ? t('The workspace model is unavailable.')
     : modelChoiceBlocked ? t('The selected model is unavailable. Choose a model or select Default to continue.')
     : providerConsentBlocked ? t('Provider models are disabled for this workspace.')
-    : current?.provider_model && providerModels.length && !pinnedModel ? t('The workspace model is unavailable.') : undefined;
+    : current?.provider_model && providerModels.length && !pinnedModel ? t('The workspace model is unavailable.')
+    : catalog.some(option => modelProvider(option.id) === 'local') && providerModels.length === 0
+      ? t('External models are unavailable in local mode.')
+      : modelPickerEntries.some(option => !option.available)
+        ? t('Unavailable models may be restricted by workspace policy or unavailable from the provider.') : undefined;
   const mayManage = !organization || current?.role === 'owner' || current?.role === 'manager';
   const memberPath = '/organizations/' + organization + '/members';
   const libraryVisible = view === 'documents';
@@ -920,7 +927,7 @@ export default function Workspace() {
         ? t('General writing and questions require an available AI model. Select a document to use Local excerpts.')
         : t('General mode. No workspace documents are used.')}
     attachments={attachments} canUpload={mayManage} t={t}
-    models={{ options: selectableModels, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel,
+    models={{ options: modelPickerEntries, value: model, unavailable: modelChoiceBlocked, defaultLabel: defaultModelLabel, status: modelStatus, onChange: chooseModel,
       onRetry: catalogUnavailable ? () => { setModels(null); setModelCatalogRevision(revision => revision + 1); } : undefined }}
     onChange={setQuestion} onSubmit={ask} onUpload={attach} onSources={setSourcePickerOpener}
     onStop={() => activeChat.current?.abort('user_stop')} />;

@@ -368,6 +368,7 @@ summary { cursor: pointer; font-weight: 600; font-size: .875rem; }
   padding-block: .32rem; background: var(--panel); color: var(--ink); font: inherit;
 }
 .composerModel optgroup { background: var(--panel); color: var(--ink); }
+.composerModel option:disabled { color: var(--muted); }
 .responseModel { display: block; margin-block: .4rem; overflow-wrap: anywhere; }
 .sendQuestion { display: flex; align-items: center; gap: .5rem; }
 .composerHint { margin: .15rem 0 0; color: var(--muted); font-size: .86rem; }
