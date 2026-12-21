@@ -1,4 +1,4 @@
-// Run against a disposable local stack in AI_MODE=local. Requires Node 24 and Chromium.
+// Run against a disposable local stack in AI_MODE=local. Requires Node 24 and Chromium. Pass --headed for desktop verification.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -30,8 +30,9 @@ const comparisonWorkbook = verifyWorkbook
   ? (await readFile(new URL('../samples/spreadsheet-acceptance.xlsx', import.meta.url))).toString('base64') : '';
 assert(chromePath && origin, 'Provide the Chrome executable and local disposable frontend URL.');
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+const headless = !process.argv.includes('--headed');
 const profile = await mkdtemp(join(tmpdir(), 'knowledge-preview-'));
-const browser = spawn(chromePath, ['--headless=new', '--disable-gpu', '--no-first-run', '--remote-debugging-pipe',
+const browser = spawn(chromePath, [...(headless ? ['--headless=new', '--disable-gpu'] : []), '--no-first-run', '--remote-debugging-pipe',
   '--no-default-browser-check', '--user-data-dir=' + profile, 'about:blank'],
 { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 let requestId = 0;
@@ -702,7 +703,7 @@ try {
       await clickControl(selector);
       await waitFor(`(${selector}).matches(':open')`, 'Pointer did not open the model dropdown');
       await clickControl(`Array.from((${selector}).options).find(option => option.value === ${JSON.stringify(model)})`);
-      await waitFor(`(${selector}).value === ${JSON.stringify(model)} && !(${selector}).matches(':open')`, 'Pointer did not choose the requested model');
+      await waitFor(`(${selector})?.value === ${JSON.stringify(model)} && !(${selector}).matches(':open')`, 'Pointer did not choose the requested model');
     };
     const ask = async text => {
       await evaluate(`document.querySelector('#question').focus()`);
@@ -718,6 +719,10 @@ try {
       const consentForm = "document.querySelector('.profileMenu[open] form')";
       await clickControl(`${consentForm}.querySelector('input[name=allow_provider]')`);
       await clickControl(`${consentForm}.querySelector('button')`);
+      // Informational entries are already present while consent is disabled.
+      await waitFor(`['gpt-4.1-mini', 'gemini/gemini-3.1-flash-lite'].every(model =>
+        [...(${selector}).options].some(option => option.value === model && !option.disabled))`,
+      'Saving synthetic consent did not enable the approved model choices');
     }
     await waitFor(`(${selector})?.options.length === 3`, 'Configured model groups were not rendered');
     if (!probeOldModelCatalog) await clickControl("document.querySelector('.profileMenu[open] summary')");
@@ -826,6 +831,14 @@ try {
         ['gpt-4.1-mini', 'gemini/gemini-3.1-flash-lite']);
       assert.equal(await evaluate(`document.getElementById('composer-model-status').textContent`), 'النماذج الخارجية غير متاحة في الوضع المحلي.');
       await choose('local-excerpts');
+      await evaluate(`(${selector}).focus()`);
+      for (const [key, code, windowsVirtualKeyCode] of [[' ', 'Space', 32], ['ArrowUp', 'ArrowUp', 38], ['Enter', 'Enter', 13]]) {
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode,
+          ...(code === 'Space' ? { text: ' ', unmodifiedText: ' ' } : {}) });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+        if (code === 'Space') await waitFor(`(${selector}).matches(':open')`, 'Keyboard did not open the local model choices');
+      }
+      await waitFor(`(${selector}).value === '' && !(${selector}).matches(':open')`, 'Keyboard did not select Default from the local catalog');
     }
     assert.equal(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
     console.log(JSON.stringify({ modelFixtures: true, providerGroups: true, homeToChatSelection: true, streamPayloads: true,

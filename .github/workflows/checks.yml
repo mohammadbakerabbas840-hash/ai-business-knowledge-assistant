@@ -32,6 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y fonts-dejavu-core poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-ara
+          composer --version
           composer install --working-dir=backend --no-interaction --prefer-dist
           python -m pip install -r ai-service/requirements.lock.txt
           npm --prefix frontend ci
@@ -104,6 +105,7 @@ jobs:
         run: |
           docker compose config --quiet
           docker compose up --build --wait --wait-timeout 120
+          docker compose exec -T api composer --version
           curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:3000 >/dev/null
           python3 scripts/evaluate.py
           python3 scripts/evaluate_organizations.py
@@ -167,6 +169,7 @@ jobs:
           python-version: "3.14"
       - name: Install locked dependencies
         run: |
+          composer --version
           composer install --working-dir=backend --no-interaction --prefer-dist
           python -m pip install -r ai-service/requirements.lock.txt
       - name: Verify PostgreSQL authorization and overlapping transactions
