@@ -904,3 +904,21 @@ Local work on `persistent-storage-staging`, based on `45fc715`. Hosted staging r
 | Offline RAG | Frozen benchmark passed 100/100 with 100% citation precision and recall, 30/30 correct abstentions and 10/10 cross-owner denials. Eight additional holdouts passed 68/68 with zero unsupported answers. These are synthetic offline measurements. |
 
 **GO for an isolated local-mode stage. NO-GO for enabling hosted provider mode or public production rollout.** Remaining gates include authorization for an isolated synthetic live run, actual model entitlement and billing reconciliation, the managed streaming path, and target-qualified backup and rollback. Confirm the runtime role grants for the new reservation table before activation. The stage must enforce an explicit cap since an unset service cap paired with an unset workspace cap does not reserve budget. A previously dispatched provider request can continue after revocation or disconnect. [Activation and rollback procedure](OPERATIONS-RUNBOOK.md#external-provider-activation-and-rollback)
+
+## Local-mode fact lookup regression — 22 December 2026
+
+The six synthetic NovaTech questions reproduced four failures on `a346ba4`. Shared terms such as company, employee, and annual could rank passages that did not establish the requested fact. Literal token matching also missed the relationship between employees and an employee-count field.
+
+- Explicit single-subject counts now require a matching count field with an integer or an explicit count statement. Passage selection preserves separately sourced counts, including conflicting values. Focused field lookups with a matching label retain passages about the full field phrase. Multi-part and duration questions retain their existing paths.
+- All six NovaTech cases passed through `/chat` and `/chat/stream`. Independent synthetic cases covered new subjects, missing counts, formatted quantities, compound questions, duration prose and conflicting citations.
+- The offline Linux Python suite passed 197 tests with four pgvector-only skips. Both frozen splits passed 100/100 with 100% citation precision and recall, 30/30 correct abstentions and 10/10 cross-owner denials per split. All eight additional holdouts passed 68/68 with zero unsupported answers. Corrective retrieval passed 24/24 per split at one candidate with correction enabled for vector and hybrid retrieval.
+- The new recognition is limited to explicit count phrasing and matching text evidence. It does not calculate counts across passages. Hosted behavior remains unverified for this change. The offline run made zero provider calls.
+
+### Second-pass review — 22 December 2026
+
+The first 30 cases exposed 18 failures in the prior uncommitted implementation. Three additional checks caught two false positives in the expanded matcher before the final correction. The final offline run passed all 33 new cases and all 47 focused lookup cases.
+
+- Count evidence now supports compatible units, simple present-tense statements, and common plurals. Full-time, part-time and temporary counts retain their qualifiers. Inconsistent units and negated statements are excluded. Contradictory eligible passages retain their source citations.
+- When a matching field label exists, supporting prose can state the same field using equivalent wording such as annual or yearly. Incidental mentions of the field are excluded. Explicit follow-ups take their subject from the current question even when prior messages are included for retrieval.
+- The full Linux Python and script suite passed 230 tests. Four PostgreSQL/pgvector tests remained skipped. Both frozen benchmark splits passed 100/100 with 100% citation precision and recall, 30/30 correct abstentions and 10/10 cross-owner denials per split. The eight additional holdouts passed 68/68 with zero unsupported answers. Corrective retrieval passed 24/24 per split at one candidate with correction enabled for vector and hybrid retrieval.
+- The matcher uses bounded English patterns and extractive citations. It does not aggregate values, resolve factual disagreements or perform general semantic entailment. Hosted behavior was outside this run. The Linux test containers had no network access.

@@ -762,6 +762,163 @@ def test_local_identity_question_keeps_matching_passage(client, monkeypatch, que
     assert [source["excerpt"] for source in response.json()["sources"]] == [passage]
 
 
+@pytest.mark.parametrize(("question", "expected"), [
+    ("How many employees does the company have?", "Employee Count: 45"),
+    ("What is the employee count?", "Employee Count: 45"),
+    ("What is the total number of employees?", "Employee Count: 45"),
+    ("What is the annual marketing budget?", "Annual Marketing Budget: $120,000."),
+    ("What is the marketing budget?", "Annual Marketing Budget: $120,000."),
+    ("Who is the CEO?", None),
+])
+def test_local_company_fact_lookup(client, monkeypatch, question, expected):
+    monkeypatch.setenv("AI_MODE", "local")
+    monkeypatch.setattr(main, "embed", lambda *_: pytest.fail("Local lookup called provider embeddings"))
+    monkeypatch.setattr(main, "provider", lambda *_: pytest.fail("Local lookup called provider generation"))
+    document = """Company Name: NovaTech Solutions
+Employee Count: 45
+Working Hours: Monday to Friday, 9 AM to 5 PM.
+Annual Leave: 21 days per employee.
+IT Department Manager: Adam Wilson.
+Annual Marketing Budget: $120,000.
+Refund Policy: Customers can request a refund within 30 days of purchase."""
+    assert upload(client, text=document).status_code == 200
+    request = {"owner_id": "1", "document_ids": ["1"], "question": question}
+    response = client.post("/chat", json=request)
+    assert response.status_code == 200
+    answer = response.json()
+    assert [source["excerpt"] for source in answer["sources"]] == ([expected] if expected else [])
+    with client.stream("POST", "/chat/stream", json=request) as streamed:
+        assert streamed.status_code == 200
+        final = [json.loads(line) for line in streamed.iter_lines()][-1]
+    assert final["type"] == "final"
+    assert final["answer"] == answer["answer"]
+    assert final["sources"] == answer["sources"]
+    if expected:
+        assert expected in answer["answer"]
+        assert [source["document_id"] for source in answer["sources"]] == ["1"]
+    else:
+        assert answer["routing"]["outcome"] == "insufficient_evidence"
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("How many contractors does this organization have?", ["Contractor Count: 8"]),
+    ("What is the total number of warehouses?", ["Warehouse Count: 1,200."]),
+    ("What is the number of temporary contractors?", []),
+    ("What is the annual training budget?", ["Annual Training Budget: $3,500."]),
+    ("What is the number of days of annual leave?", ["Annual Leave: 21 days."]),
+    ("What is the contractor count and warehouse count?", ["Contractor Count: 8", "Warehouse Count: 1,200."]),
+])
+def test_local_field_lookup_generalizes_to_new_subjects(question, expected):
+    rows = [{"document": "2", "source": "page 1", "content":
+             "Organization Name: Synthetic Cooperative\n"
+             "Contractor Count: 8\nWarehouse Count: 1,200.\n"
+             "Annual Training Budget: $3,500.\nAnnual Leave: 21 days.\n"
+             "Only temporary contractors can claim the 12 dollar allowance."}]
+    answer = main.local_answer(rows, question, question)
+    assert [source["excerpt"] for source in answer["sources"]] == expected
+
+
+def test_local_count_preserves_conflicting_citations_and_prose():
+    rows = [
+        {"document": "1", "source": "page 1", "content": "Employee Count: 45"},
+        {"document": "2", "source": "page 3", "content": "Headcount: 48"},
+        {"document": "3", "source": "page 1", "content": "The company employs 46 employees."},
+    ]
+    question = "What is the employee count?"
+    answer = main.local_answer(rows, question, question)
+    assert {(source["document_id"], source["excerpt"]) for source in answer["sources"]} == {
+        ("1", "Employee Count: 45"), ("2", "Headcount: 48"), ("3", "The company employs 46 employees."),
+    }
+
+
+@pytest.mark.parametrize(("question", "passage"), [
+    ("What is the total number of employees?", "Employee Count: 45 employees"),
+    ("What is the employee count?", "NovaTech employs 45 employees."),
+    ("What is the employee count?", "Harbor Research employs 28 employees."),
+    ("What is the employee count?", "We have 45 employees."),
+    ("What is the number of companies?", "Company Count: 12"),
+    ("What is the number of facilities?", "Facility Count: 8"),
+    ("What is the number of branches?", "Branch Count: 17"),
+    ("What is the number of categories?", "Category Count: 24"),
+    ("What is the total number of employees?", "Total Employee Count: 45 employees"),
+    ("What is the full-time employee count?", "Full-time Employee Count: 30 employees"),
+    ("What is the part time employee count?", "We have 10 part-time employees."),
+    ("What is the temporary employee count?", "Temporary Employee Count: 5 temporary employees"),
+])
+def test_local_count_forms(question, passage):
+    rows = [{"document": "1", "source": "page 1", "content": passage}]
+    assert [source["excerpt"] for source in main.local_answer(rows, question, question)["sources"]] == [passage]
+
+
+@pytest.mark.parametrize(("question", "passage"), [
+    ("What is the total number of employees?", "Full-time Employee Count: 30"),
+    ("What is the total number of employees?", "There are 10 part-time employees."),
+    ("What is the employee count?", "Employee Count: 5 temporary employees"),
+    ("What is the temporary employee count?", "Employee Count: 45"),
+    ("What is the full-time employee count?", "Part-time Employee Count: 10"),
+    ("What is the employee count?", "We may hire 45 employees."),
+    ("What is the employee count?", "We have 45 employee records."),
+    ("What is the employee count?", "Employee Count: $45"),
+    ("What is the employee count?", "NovaTech does not employ 45 employees."),
+    ("What is the employee count?", "NovaTech Never Employs 45 Employees."),
+    ("What is the part-time employee count?", "Part-time Employee Count: 10 total employees"),
+    ("What is the temporary employee count?", "Temporary Employee Count: 5 full-time employees"),
+    ("What is the employee count?", "Employee Count: 45 clients"),
+    ("What is the employee count?", "Company founded in 1995. Allowance is USD 300 per employee."),
+    ("What is the employee count?", "Employee Count: not reported"),
+])
+def test_local_count_requires_matching_subject_and_quantity(question, passage):
+    rows = [{"document": "1", "source": "page 1", "content": passage}]
+    assert main.local_answer(rows, question, question)["sources"] == []
+
+
+def test_local_count_preserves_conflicting_labeled_and_prose_values():
+    rows = [
+        {"document": "1", "source": "page 1", "content": "Employee Count: 45 employees"},
+        {"document": "2", "source": "page 1", "content": "We have 48 employees."},
+        {"document": "3", "source": "page 1", "content": "Temporary Employee Count: 3"},
+    ]
+    question = "What is the total number of employees?"
+    answer = main.local_answer(rows, question, question)
+    assert {(source["document_id"], source["excerpt"]) for source in answer["sources"]} == {
+        ("1", "Employee Count: 45 employees"), ("2", "We have 48 employees."),
+    }
+
+
+def test_local_direct_field_keeps_relevant_prose_and_drops_mentions():
+    passages = [
+        "Annual Marketing Budget: $120,000.",
+        "The yearly marketing budget is $125,000.",
+        "The annual marketing budget meeting is on Friday.",
+        "Annual Leave: 21 days.",
+    ]
+    question = "What is the annual marketing budget?"
+    rows = [{"document": "1", "source": "page 1", "content": "\n".join(passages)}]
+    assert {source["excerpt"] for source in main.local_answer(rows, question, question)["sources"]} == set(passages[:2])
+
+
+@pytest.mark.parametrize(("question", "passage", "expected"), [
+    ("And what is the employee count?", "Employee Count: 45", ["Employee Count: 45"]),
+    ("What about the employee count?", "Employee Count: 45", ["Employee Count: 45"]),
+    ("And what is the employee count?", "Temporary Employee Count: 5", []),
+    ("And what is the annual marketing budget?", "Annual Marketing Budget: $120,000.",
+     ["Annual Marketing Budget: $120,000."]),
+])
+def test_local_explicit_follow_up_uses_current_subject(client, monkeypatch, question, passage, expected):
+    monkeypatch.setenv("AI_MODE", "local")
+    monkeypatch.setattr(main, "embed", lambda *_: pytest.fail("Local follow-up called provider embeddings"))
+    monkeypatch.setattr(main, "provider", lambda *_: pytest.fail("Local follow-up called provider generation"))
+    assert upload(client, text=f"{passage}\nAnnual Leave: 21 days per employee.").status_code == 200
+    response = client.post("/chat", json={
+        "owner_id": "1", "document_ids": ["1"], "question": question,
+        "history": ["What is the annual leave? Someone mentioned 999 employees."],
+    })
+    assert response.status_code == 200
+    answer = response.json()
+    assert [source["excerpt"] for source in answer["sources"]] == expected
+    assert "999" not in answer["answer"]
+
+
 def test_local_evidence_preserves_separate_facets_and_drops_same_document_overlap(monkeypatch):
     monkeypatch.setenv("RAG_LOCAL_EVIDENCE", "adaptive")
     question = "What are the travel reimbursement limit and cancellation deadline?"
