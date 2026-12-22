@@ -116,6 +116,102 @@ def requested_identity_subject(question: str) -> set[str] | None:
     return identity_terms(_ORGANIZATION_SCOPE.sub("", match[1])) if match else None
 
 
+_FIELD_QUESTION = re.compile(r"(?:and )?what (?:is|about) (?:the )?(.+)")
+_FIELD_STATEMENT = re.compile(r"(.+?) (?:is|was|totals|amounts to) (\S.*)")
+_COMPOUND_QUESTION = re.compile(r"[,;?؟]|\b(?:and|or|versus)\b")
+_ORG_NOUN = r"(?:company|business|organi[sz]ation|firm|corporation)"
+_COUNT_OF = re.compile(r"(?:total )?(?:number|count) of (.+)")
+_COUNT_AT_ORG = re.compile(rf"(?:and )?how many (.+?) does (?:the |our |this |your )?{_ORG_NOUN} have")
+_INTEGER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_COUNT_VALUE = re.compile(rf"{_INTEGER}(?: (?P<unit>[\w -]+))?")
+_ORG_NAME = r"[A-Z][\w&'-]*(?: [A-Z][\w&'-]*){0,5}"
+_COUNT_HEDGE = re.compile(r"\b(?:never|not|possibly|probably|perhaps|maybe|formerly|previously)\b")
+_COUNT_STATEMENT = re.compile(
+    rf"(?:(?i:(?:the |our |this )?{_ORG_NOUN} (?:has|employs)|there are|we have)|"
+    rf"{_ORG_NAME} (?i:has|employs)) {_INTEGER} (?P<subject>[\w -]+)"
+)
+
+
+def direct_field_subject(question: str) -> str | None:
+    text = " ".join(lexical_form(question).split()).rstrip("?؟.! ")
+    match = _FIELD_QUESTION.fullmatch(text)
+    return match[1] if match and not _COMPOUND_QUESTION.search(match[1]) else None
+
+
+def _field_name_matches(subject: str, name: str) -> bool:
+    def words(text: str) -> list[str]:
+        return ["annual" if word == "yearly" else word for word in re.findall(r"\w+", lexical_form(text))]
+
+    requested = words(subject)
+    return bool(requested and words(name)[-len(requested):] == requested)
+
+
+def labeled_field_matches(subject: str, passage: str) -> bool:
+    label, separator, value = passage.partition(":")
+    return bool(separator and len(label) <= 80 and value.strip() and _field_name_matches(subject, label))
+
+
+def supports_field(subject: str, passage: str) -> bool:
+    if labeled_field_matches(subject, passage):
+        return True
+    statement = _FIELD_STATEMENT.fullmatch(" ".join(lexical_form(passage).split()))
+    return bool(statement and _field_name_matches(subject, statement[1]))
+
+
+def _count_key(subject: str) -> str:
+    # Normalize the noun while keeping qualifiers such as full-time and temporary.
+    prefix, separator, noun = " ".join(subject.replace("-", " ").split()).removeprefix("total ").rpartition(" ")
+    if noun in {"headcount", "staff"}:
+        noun = "employee"
+    elif len(noun) > 3 and noun.endswith("ies"):
+        noun = noun[:-3] + "y"
+    elif noun.endswith(("ches", "shes", "xes", "zes", "sses")):
+        noun = noun[:-2]
+    elif len(noun) > 1 and noun.endswith("s") and not noun.endswith(("ss", "us", "is")):
+        noun = noun[:-1]
+    return prefix + separator + noun
+
+
+def _count_label(label: str) -> str | None:
+    label = _ORGANIZATION_SCOPE.sub("", label).strip()
+    if label == "headcount":
+        return "employee"
+    of = _COUNT_OF.fullmatch(label)
+    if of:
+        return _count_key(of[1])
+    if label.endswith(" count"):
+        return _count_key(label.removesuffix(" count"))
+    return None
+
+
+def count_subject(question: str, field: str | None) -> str | None:
+    text = " ".join(lexical_form(question).split()).rstrip("?؟.! ")
+    match = _COUNT_AT_ORG.fullmatch(text)
+    subject = _count_key(match[1]) if match else _count_label(field) if field else None
+    # Durations and scoped phrases can be stated as policy prose without an explicit count field.
+    if subject and not _COMPOUND_QUESTION.search(subject) and not re.search(
+        r"\b(?:second|minute|hour|day|week|month|year|of|in|at|for|per)\b", subject
+    ):
+        return subject
+    return None
+
+
+def supports_count(subject: str, passage: str) -> bool:
+    text = " ".join(lexical_form(passage).split()).rstrip(". ")
+    label, separator, value = text.partition(":")
+    if not separator:
+        label, separator, value = text.partition(" is ")
+    if separator and _count_label(label) == subject and (quantity := _COUNT_VALUE.fullmatch(value.strip())):
+        unit = quantity["unit"]
+        if unit is None:
+            return True
+        unit_key = _count_key(unit)
+        return unit_key == subject or (not unit.startswith("total ") and unit_key == subject.rsplit(" ", 1)[-1])
+    # Keep original capitalization to recognize a name without treating arbitrary prose as a subject.
+    statement = _COUNT_STATEMENT.fullmatch(" ".join(unicodedata.normalize("NFKC", passage).split()).rstrip(". "))
+    return bool(statement and not _COUNT_HEDGE.search(text) and _count_key(lexical_form(statement["subject"])) == subject)
+
+
 def price_subject(question: str) -> set[str] | None:
     if not _PRICE_QUESTION.search(lexical_form(question)):
         return None

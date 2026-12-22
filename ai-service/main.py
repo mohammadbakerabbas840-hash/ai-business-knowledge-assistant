@@ -30,6 +30,7 @@ from retrieval import context, corrective_context, keyword_match, keyword_terms,
 from retrieval import requested_leave_extension, requested_policy_subjects, supports_leave_extension, supports_policy_extension
 from retrieval import asks_extension_approver_without_subject, requested_patent_subject, states_extension_approval, supports_patent_ownership
 from retrieval import identity_terms, requested_identity_subject
+from retrieval import count_subject, direct_field_subject, labeled_field_matches, supports_count, supports_field
 from evidence import checked_claims, instruction_like, screening_enabled
 from query_router import Intent, Route, calculate, classify
 from comparison import compare_documents
@@ -1137,6 +1138,8 @@ def local_answer(rows, question, query, *, overview=False, summary=False):
     question_terms, query_terms = keyword_terms(question, multilingual), keyword_terms(query, multilingual)
     literal_query = keyword_terms(query, multilingual, expand=False) if os.getenv("RAG_PARAPHRASE_KEYWORDS", "false").lower() == "true" else None
     requested_price = price_subject(question)
+    field = direct_field_subject(question) if not overview else None
+    count = count_subject(question, field) if not overview else None
     policy_subjects = requested_policy_subjects(question, question_terms)
     leave_extension = requested_leave_extension(question, multilingual=multilingual) if not (overview or summary) else None
     implicit_approval = multilingual and asks_extension_approver_without_subject(question)
@@ -1151,6 +1154,8 @@ def local_answer(rows, question, query, *, overview=False, summary=False):
             passage = passage.strip()
             if not passage or (screen and instruction_like(passage)):
                 continue
+            if count is not None and not supports_count(count, passage):
+                continue
             if requested_price is not None and not supports_price(requested_price, passage):
                 continue
             if patent_subject is not None and not supports_patent_ownership(patent_subject, passage):
@@ -1162,7 +1167,9 @@ def local_answer(rows, question, query, *, overview=False, summary=False):
             if policy_subjects and not supports_policy_extension(policy_subjects, words, passage):
                 continue
             score = 2 * match(words, question_terms) + match(words, query_terms)
-            if leave_extension:
+            if count is not None:
+                score = max(1, score)
+            elif leave_extension:
                 previous = passages[position - 1] if position else ""
                 if screen and instruction_like(previous):
                     previous = ""
@@ -1179,11 +1186,14 @@ def local_answer(rows, question, query, *, overview=False, summary=False):
             if score or overview:
                 candidates.append((score, query_terms & words,
                                    {"document": row["document"], "location": row["source"], "excerpt": passage[:700]}))
+    if field and count is None and any(labeled_field_matches(field, item["excerpt"]) for _, _, item in candidates):
+        # Keep passages that state the field value, including prose restatements.
+        candidates = [candidate for candidate in candidates if supports_field(field, candidate[2]["excerpt"])]
     candidates.sort(key=lambda item: item[0], reverse=True)
     if os.getenv("RAG_LOCAL_EVIDENCE", "adaptive") == "legacy":
         ranked = [item[2] for item in candidates]
     else:
-        ranked = local_evidence(candidates, summary=summary)
+        ranked = local_evidence(candidates, prune_weak=not summary and count is None)
     ranked = select_context(ranked) if overview else ranked[:5]
     if implicit_approval and (len({row["document"] for row in rows}) != 1
                               or len({normalized_text(item["excerpt"]) for _, _, item in candidates}) != 1):
@@ -1198,7 +1208,7 @@ def local_answer(rows, question, query, *, overview=False, summary=False):
     return {"answer": answer, "sources": sources, "model": LOCAL_MODEL, "usage": {}}
 
 
-def local_evidence(candidates, *, summary):
+def local_evidence(candidates, *, prune_weak):
     if not candidates:
         return []
     best = candidates[0][0]
@@ -1210,7 +1220,7 @@ def local_evidence(candidates, *, summary):
         if key in seen:
             continue
         # A weaker passage can contribute a separate facet of a multi-part question.
-        if not summary and best and score * 2 < best and not keyword_match(matched - covered, matched):
+        if prune_weak and best and score * 2 < best and not keyword_match(matched - covered, matched):
             continue
         seen.add(key)
         covered.update(matched)
