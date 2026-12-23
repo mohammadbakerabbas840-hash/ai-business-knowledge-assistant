@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+import re
 from threading import Lock
 
 
@@ -123,6 +124,22 @@ def index_write(db, owner, document):
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (f"knowledge_index:{owner}/{document}",))
     else:
         db.execute("BEGIN IMMEDIATE")
+
+
+def preserve_inline_revocations(source, destination) -> int:
+    """Migrate the earlier SQLite marker before its index entry can be overwritten."""
+    count = 0
+    for owner, document, digest, marker in source.execute(
+            "SELECT owner, document, digest, signature FROM indexed_documents WHERE substr(signature,1,8)='revoked:'"):
+        match = re.fullmatch(r"revoked:([1-9][0-9]{0,9}):([0-9]{1,19})", marker)
+        if not match:
+            raise IndexUnavailable("Invalid legacy screening marker")
+        result = destination.execute("""INSERT INTO screening_revocations
+            (owner, document, digest, document_version, detected_generation)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+            (owner, document, digest, int(match[1]), int(match[2])))
+        count += result.rowcount
+    return count
 
 
 def vector_value(db, vector_json):

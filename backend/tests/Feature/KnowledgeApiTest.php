@@ -312,7 +312,7 @@ class KnowledgeApiTest extends TestCase
 
     public function test_readiness_correlates_requests_and_does_not_expose_upstream_details(): void
     {
-        Http::fake(['*/ready' => Http::sequence()->push(['status' => 'ready'])->push(['detail' => 'Private host'], 503)]);
+        Http::fake(['*/ready' => Http::sequence()->push(['status' => 'ready', 'quarantine' => Document::screeningContract()], 200, ['X-Knowledge-Protocol' => '2'])->push(['detail' => 'Private host'], 503)]);
         $healthy = $this->getJson('/api/readiness')->assertOk()->assertExactJson(['status' => 'ready']);
         $id = $healthy->headers->get('X-Request-Id');
         $this->assertNotEmpty($id);
@@ -325,7 +325,7 @@ class KnowledgeApiTest extends TestCase
         Http::fake(['*/ready' => Http::sequence()
             ->push('<html>Wrong upstream</html>', 200)
             ->push(['status' => 'ready'], 200, ['X-Knowledge-Protocol' => '99'])
-            ->push(['status' => 'ready'], 200, ['X-Knowledge-Protocol' => '1'])]);
+            ->push(['status' => 'ready', 'quarantine' => Document::screeningContract()], 200, ['X-Knowledge-Protocol' => '2'])]);
 
         $this->getJson('/api/readiness')->assertStatus(503)->assertExactJson(['status' => 'unavailable']);
         $this->getJson('/api/readiness')->assertStatus(503)->assertExactJson(['status' => 'unavailable']);
@@ -336,14 +336,14 @@ class KnowledgeApiTest extends TestCase
     {
         config(['app.release_revision' => 'aabbccd']);
         Http::fake(['*/version' => Http::sequence()
-            ->push(['revision' => 'aabbccd', 'protocol' => '1'])
+            ->push(['revision' => 'aabbccd', 'protocol' => '2', 'quarantine' => Document::screeningContract()])
             ->push(['revision' => 'synthetic-secret', 'protocol' => '2', 'token' => 'synthetic-secret'])]);
 
         $this->getJson('/api/release')->assertOk()->assertExactJson([
             'status' => 'compatible',
             'services' => [
-                'laravel' => ['revision' => 'aabbccd', 'protocol' => '1'],
-                'fastapi' => ['revision' => 'aabbccd', 'protocol' => '1'],
+                'laravel' => ['revision' => 'aabbccd', 'protocol' => '2'],
+                'fastapi' => ['revision' => 'aabbccd', 'protocol' => '2'],
             ],
         ]);
         $this->getJson('/api/release')->assertStatus(503)->assertJsonPath('status', 'incompatible')
@@ -1876,7 +1876,8 @@ class KnowledgeApiTest extends TestCase
             ->assertJsonMissingPath('storage_disk')->json('id');
         $document = Document::findOrFail($id);
         $this->assertSame('s3', $document->storage_disk);
-        $document->update(['status' => 'ready', 'chunks' => 1]);
+        Http::fake(['*/documents' => Http::response(['chunks' => 1])]);
+        (new IndexDocument($id))->handle(app(AiService::class));
         $this->postJson('/api/documents', ['file' => $upload($contents)])->assertOk()->assertJsonPath('id', $id);
         $download = $this->get('/api/documents/'.$id.'/download')->assertOk()->streamedContent();
         $this->assertSame($contents, $download);

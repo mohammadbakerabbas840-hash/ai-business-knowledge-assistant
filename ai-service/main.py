@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import time
 from datetime import datetime, timezone
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, closing, suppress
 from contextvars import ContextVar
 from uuid import UUID, uuid4
 from pathlib import Path
@@ -22,10 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from typing import Annotated, Literal
 
 from documents import DocumentError
-from index_database import IndexPool, IndexUnavailable, PostgresIndex, configured_postgres, index_write, request_index_pool, vector_value
+from index_database import IndexPool, IndexUnavailable, PostgresIndex, configured_postgres, index_write, preserve_inline_revocations, request_index_pool, vector_value
 from parser_process import ParserUnavailable
 from parser_gateway import parse_upload, parser_ready
-from malware import ScannerUnavailable, scan_document, scanner_ready
+from malware import MalwareDetected, SCREENING_POLICY, ScannerUnavailable, scan_document, scanner_ready, screening_required, screening_contract
 from retrieval import context, corrective_context, keyword_match, keyword_terms, multilingual_enabled, normalized_text, price_subject, rank, setting, supports_price, vector_norm
 from retrieval import requested_leave_extension, requested_policy_subjects, supports_leave_extension, supports_policy_extension
 from retrieval import asks_extension_approver_without_subject, requested_patent_subject, states_extension_approval, supports_patent_ownership
@@ -63,7 +63,7 @@ app = FastAPI(title="Business Assistant AI", version="0.1.0", lifespan=lifespan)
 logger = logging.getLogger("uvicorn.error")
 request_id = ContextVar("request_id", default="")
 INDEX_LEASE_SECONDS = 330
-RELEASE_PROTOCOL = "1"
+RELEASE_PROTOCOL = "2"
 personal_provider_consent = ContextVar("personal_provider_consent", default=False)
 provider_budget_header = ContextVar("provider_budget_header", default=None)
 allowed_models_header = ContextVar("allowed_models_header", default=None)
@@ -77,11 +77,30 @@ PROVIDER_RATES = {
     "gemini/gemini-3.5-flash-lite": (300_000, 2_500_000),
 }
 GENERATION_SUFFIX = """('"' || CAST(g.generation AS TEXT) || '"]')"""
-PUBLISHED_GENERATION = f"""(g.generation=0 OR
+PUBLISHED_GENERATION = f"""substr(i.signature, 1, 8) <> 'revoked:' AND (g.generation=0 OR
     substr(i.signature, length(i.signature)-length({GENERATION_SUFFIX})+1)={GENERATION_SUFFIX})"""
-PUBLISHED_CHUNK = f"""EXISTS (
-    SELECT 1 FROM indexed_documents i JOIN index_generations g USING(owner, document)
-    WHERE i.owner=chunks.owner AND i.document=chunks.document AND {PUBLISHED_GENERATION})"""
+# A clean signature contains the current policy, version, digest and generation as its last JSON fields.
+SCREENED_SUFFIX = f"""('"scan:{SCREENING_POLICY}", "' || CAST(i.document_version AS TEXT) || ':' || i.digest || '", ' || {GENERATION_SUFFIX})"""
+
+
+def published_generation(strict: bool = False) -> str:
+    permitted = """NOT EXISTS (SELECT 1 FROM screening_revocations r
+        WHERE r.owner=i.owner AND r.document=i.document AND r.digest=i.digest
+        AND (i.document_version IS NULL OR r.document_version=i.document_version))"""
+    if strict or screening_required():
+        now = int(time.time())
+        age = screening_contract()["receipt_max_age"]
+        stamp = f"substr(i.signature, length(i.signature)-length({SCREENED_SUFFIX})-12, 10)"
+        return (f"{permitted} AND i.document_version IS NOT NULL AND substr(i.signature, length(i.signature)-length({SCREENED_SUFFIX})+1)={SCREENED_SUFFIX}"
+                f" AND length({stamp})=10 AND {stamp} > '{now - age:010d}' AND {stamp} <= '{now:010d}'")
+    return f"{permitted} AND {PUBLISHED_GENERATION}"
+
+
+def published_chunk(scope: str = "") -> str:
+    return f"""EXISTS (
+        SELECT 1 FROM indexed_documents i JOIN index_generations g USING(owner, document)
+        WHERE i.owner=chunks.owner AND i.document=chunks.document AND {published_generation(bool(scope))} {scope})"""
+
 
 
 def stage_elapsed(stage, started):
@@ -104,6 +123,13 @@ async def unavailable_index(_request: Request, _error: Exception) -> JSONRespons
 
 @app.middleware("http")
 async def correlate(request: Request, call_next):
+    # Strict Laravel calls a path that a quarantine-unaware service cannot process.
+    prefix = "/quarantine/v2"
+    if request.scope["path"].startswith(prefix + "/"):
+        request.scope["path"] = request.scope["path"][len(prefix):]
+        raw_path = request.scope.get("raw_path")
+        if raw_path is not None and raw_path.startswith(prefix.encode("ascii")):
+            request.scope["raw_path"] = raw_path[len(prefix):]
     try:
         identifier = str(UUID(request.headers.get("X-Request-Id", "")))
     except ValueError:
@@ -142,13 +168,26 @@ OwnerNamespace = Annotated[str, StringConstraints(pattern=r"^(?:[1-9][0-9]{0,17}
 HistoryEntry = Annotated[str, StringConstraints(max_length=1000)]
 
 
-def authorize(x_service_token: str = Header(default=""), x_knowledge_protocol: str | None = Header(default=None)):
+def authorize(request: Request, x_service_token: str = Header(default=""), x_knowledge_protocol: str | None = Header(default=None),
+              x_quarantine_contract: str | None = Header(default=None),
+              x_expected_revision: str | None = Header(default=None)):
     started = time.monotonic()
     expected = os.getenv("AI_SERVICE_TOKEN", "")
     if not expected or not secrets.compare_digest(x_service_token.encode(), expected.encode()):
         raise HTTPException(401, "Invalid service credentials")
     if x_knowledge_protocol is not None and x_knowledge_protocol != RELEASE_PROTOCOL:
         raise HTTPException(409, "Incompatible AI service protocol")
+    if request.url.path != "/version":
+        if x_knowledge_protocol is not None or screening_required():
+            try:
+                capability = json.loads(x_quarantine_contract or "")
+                if (x_knowledge_protocol != RELEASE_PROTOCOL or not isinstance(capability, dict)
+                        or capability != screening_contract()
+                        or any(type(capability.get(key)) is not int for key in ("receipt_max_age", "signature_max_age"))
+                        or (x_expected_revision and x_expected_revision != release_revision())):
+                    raise ValueError()
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(409, "Incompatible quarantine policy") from exc
     stage_elapsed("service_auth", started)
 
 
@@ -181,6 +220,20 @@ def database(*, acquisition_timeout: float | None = None, readonly: bool = False
         owner TEXT, document TEXT, generation INTEGER NOT NULL, token TEXT NOT NULL, expires_at INTEGER NOT NULL,
         PRIMARY KEY(owner,document)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS screening_revocations (
+        owner TEXT, document TEXT, digest TEXT NOT NULL, document_version INTEGER NOT NULL,
+        detected_generation INTEGER NOT NULL, PRIMARY KEY(owner,document,digest,document_version)
+    )""")
+    # Old local indexes lack version provenance. Leave it null until an authorized re-scan.
+    for table, column, kind in (("indexed_documents", "document_version", "INTEGER"),
+                                ("index_leases", "document_version", "INTEGER"), ("index_leases", "digest", "TEXT")):
+        if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                    if table == "indexed_documents":
+                        preserve_inline_revocations(db, db)
     return db
 
 
@@ -337,11 +390,14 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/version", dependencies=[Depends(authorize)])
-def release_version() -> dict[str, str]:
+def release_revision() -> str:
     revision = os.getenv("RELEASE_REVISION") or os.getenv("RENDER_GIT_COMMIT", "")
-    return {"revision": revision if re.fullmatch(r"[0-9a-f]{7,40}", revision) else "unidentified",
-            "protocol": RELEASE_PROTOCOL}
+    return revision if re.fullmatch(r"[0-9a-f]{7,40}", revision) else "unidentified"
+
+
+@app.get("/version", dependencies=[Depends(authorize)])
+def release_version() -> dict:
+    return {"revision": release_revision(), "protocol": RELEASE_PROTOCOL, "quarantine": screening_contract()}
 
 
 @app.get("/ready", dependencies=[Depends(authorize)])
@@ -357,9 +413,11 @@ def ready(response: Response):
                     db.execute("SET LOCAL lock_timeout TO '1s'")
                     db.execute("UPDATE chunks SET model=model WHERE FALSE")
                     db.execute("SELECT generation FROM index_generations LIMIT 0")
-                    db.execute("SELECT token FROM index_leases LIMIT 0")
-                    db.execute("SELECT digest FROM indexed_documents LIMIT 0")
+                    db.execute("SELECT token, digest, document_version FROM index_leases LIMIT 0")
+                    db.execute("SELECT digest, document_version FROM indexed_documents LIMIT 0")
                     db.execute("SELECT document FROM deleted_documents LIMIT 0")
+                    db.execute("SELECT detected_generation FROM screening_revocations LIMIT 0")
+                    db.execute("INSERT INTO screening_revocations SELECT * FROM screening_revocations WHERE FALSE")
                     if not local_index():
                         db.execute("UPDATE provider_daily_reservations SET reserved=reserved WHERE FALSE")
             else:
@@ -374,7 +432,7 @@ def ready(response: Response):
         is_ready = False
     if not is_ready:
         raise HTTPException(503, "Service unavailable")
-    return {"status": "ready"}
+    return {"status": "ready", "quarantine": screening_contract()}
 
 
 def claim_index_generation(db: sqlite3.Connection, owner: str, document: str, generation: int) -> None:
@@ -406,18 +464,83 @@ def cached_index_valid(db: sqlite3.Connection, owner: str, document: str, expect
         return False
 
 
+def revoke_screening(owner: str, document: str, digest: str, version: int, generation: int) -> None:
+    scope = (owner, document)
+    db = database()
+    try:
+        with db:
+            index_write(db, *scope)
+            # Revocation follows the immutable original across all indexing attempts.
+            db.execute("""INSERT INTO screening_revocations
+                (owner, document, digest, document_version, detected_generation)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""", (*scope, digest, version, generation))
+            db.execute("""DELETE FROM index_leases WHERE owner=? AND document=?
+                AND digest=? AND document_version=?""", (*scope, digest, version))
+    finally:
+        db.close()
+
+
+class ScreeningRevocation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    owner_id: OwnerNamespace
+    document_id: Identifier
+    sha256: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    version: int = Field(ge=1, le=2_147_483_647)
+    generation: int = Field(ge=0, le=9_223_372_036_854_775_807)
+
+
+def malware_rejection(identity: ScreeningRevocation | None) -> HTTPException:
+    revoked = False
+    if identity is not None:
+        try:
+            revoke_screening(identity.owner_id, identity.document_id, identity.sha256, identity.version, identity.generation)
+            revoked = True
+        except (IndexUnavailable, sqlite3.Error, OSError):
+            logger.warning("rag.screening_revocation_pending request_id=%s", request_id.get())
+    return HTTPException(422, "The document was rejected by malware screening.",
+                         headers={"X-Index-Error": "malware_detected",
+                                  "X-Screening-Revoked": "true" if revoked else "false"})
+
+
+def require_unrevoked(db, scope: tuple[str, str], digest: str, version: int) -> None:
+    if db.execute("""SELECT 1 FROM screening_revocations
+                     WHERE owner=? AND document=? AND digest=? AND document_version=?""",
+                  (*scope, digest, version)).fetchone():
+        raise HTTPException(422, "Document screening was revoked",
+                            headers={"X-Index-Error": "malware_detected", "X-Screening-Revoked": "true"})
+
+
+@app.post("/screening/revoke", dependencies=[Depends(authorize)], status_code=204)
+def revoke_document_screening(receipt: ScreeningRevocation):
+    revoke_screening(receipt.owner_id, receipt.document_id, receipt.sha256, receipt.version, receipt.generation)
+
+
 @app.post("/spreadsheet-analysis", dependencies=[Depends(authorize)])
 def spreadsheet_analysis(file: UploadFile = File(...),
                          sheet: Annotated[str | None, Form(max_length=100)] = None,
                          question: Annotated[str | None, Form(max_length=160)] = None,
                          export: Annotated[Literal["xlsx", "pdf"] | None, Form()] = None,
                          workspace: Annotated[str | None, Form(max_length=100)] = None,
-                         locale: Annotated[Literal["ar", "en"], Form()] = "en"):
+                         locale: Annotated[Literal["ar", "en"], Form()] = "en",
+                         screening_identity: Annotated[str | None, Form(max_length=512)] = None):
     if Path(file.filename or "").suffix.lower() not in {".csv", ".xlsx"}:
         raise HTTPException(422, "Choose a CSV or XLSX document")
     data = file.file.read(10 * 1024 * 1024 + 1)
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(413, "Maximum document size is 10 MB")
+    identity = None
+    if screening_identity is not None:
+        try:
+            identity = ScreeningRevocation.model_validate_json(screening_identity)
+            if not secrets.compare_digest(identity.sha256, hashlib.sha256(data).hexdigest()):
+                raise ValueError()
+        except ValueError as exc:
+            raise HTTPException(409, "Spreadsheet screening identity mismatch") from exc
+    elif screening_required():
+        raise HTTPException(409, "Spreadsheet screening identity is required")
+    if identity is not None:
+        with closing(database()) as db:
+            require_unrevoked(db, (identity.owner_id, identity.document_id), identity.sha256, identity.version)
     try:
         scan_document(data)
         options = {"sheet": sheet, "question": question}
@@ -427,6 +550,8 @@ def spreadsheet_analysis(file: UploadFile = File(...),
             options["workspace"] = workspace
             options["locale"] = locale
         return parse_upload(file.filename, data, options)
+    except MalwareDetected as error:
+        raise malware_rejection(identity) from error
     except DocumentError as error:
         raise HTTPException(422, str(error)) from error
     except (ParserUnavailable, ScannerUnavailable) as error:
@@ -434,10 +559,11 @@ def spreadsheet_analysis(file: UploadFile = File(...),
 
 
 @app.post("/documents", dependencies=[Depends(authorize)])
-def ingest(owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(...), file: UploadFile = File(...),
+def ingest(response: Response, owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(...), file: UploadFile = File(...),
            x_allow_provider: bool = Header(default=False),
            x_qualification_reindex: bool = Header(default=False),
-           generation: Annotated[int, Form(ge=0, le=9_223_372_036_854_775_807)] = 0):
+           generation: Annotated[int, Form(ge=0, le=9_223_372_036_854_775_807)] = 0,
+           version: Annotated[int, Form(ge=1, le=2_147_483_647)] = 1):
     scope = require_provider_permission(owner_id, x_allow_provider)
     if scope is not None and (not x_qualification_reindex or document_id != scope["document"] or generation == 0):
         raise HTTPException(403, "Provider qualification document denied")
@@ -445,29 +571,44 @@ def ingest(owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(
     data = file.file.read(10 * 1024 * 1024 + 1)
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(413, "Maximum document size is 10 MB")
-    try:
-        scan_document(data)
-    except DocumentError as exc:
-        raise HTTPException(422, str(exc), headers={"X-Index-Error": "document_parse_failed"}) from exc
-    except ScannerUnavailable as exc:
-        raise HTTPException(503, str(exc), headers={"X-Index-Error": "document_parse_failed"}) from exc
     digest = hashlib.sha256(data).hexdigest()
+    if scope is not None and not secrets.compare_digest(digest, scope["digest"]):
+        raise HTTPException(403, "Provider qualification document denied")
+    with closing(database()) as db:
+        require_unrevoked(db, (owner_id, document_id), digest, version)
+    try:
+        signature_at = scan_document(data)
+    except MalwareDetected as exc:
+        identity = ScreeningRevocation(owner_id=owner_id, document_id=document_id, sha256=digest,
+                                       version=version, generation=generation)
+        raise malware_rejection(identity) from exc
+    except ScannerUnavailable as exc:
+        raise HTTPException(503, str(exc), headers={"X-Index-Error": "scanner_unavailable"}) from exc
+    scanned = datetime.now(timezone.utc).replace(microsecond=0)
     if scope is not None:
-        if not secrets.compare_digest(digest, scope["digest"]):
-            raise HTTPException(403, "Provider qualification document denied")
         reserve_counter(scope["reindex_key"], "qualification", 1, 1, "provider_budget_exceeded")
     signature_fields = ["structure-v2", embedding_model(), provider_settings().openai_url,
                         Path(file.filename or "").suffix.lower(),
                         os.getenv("OCR_TESSERACT", ""), os.getenv("OCR_PDFTOPPM", ""), os.getenv("OCR_LANGUAGES", "eng+ara"),
                         os.getenv("RAG_CHUNK_CHARS", "1200"), os.getenv("RAG_OVERLAP_CHARS", "150")]
-    if generation:
+    if signature_at is not None:
+        signature_fields.extend([str(int(scanned.timestamp())), f"scan:{SCREENING_POLICY}",
+                                 f"{version}:{digest}", str(generation)])
+    elif generation:
         signature_fields.append(str(generation))
     signature = json.dumps(signature_fields)
-    return index_document(owner_id, document_id, generation, file.filename or "", data, digest, signature, started)
+    indexed = index_document(owner_id, document_id, generation, file.filename or "", data, digest, signature, started, version)
+    if signature_at is not None:
+        response.headers["X-Document-Screening"] = json.dumps({
+            "owner": owner_id, "document_id": document_id, "sha256": digest, "generation": generation,
+            "version": version, "scanned_at": scanned.isoformat(), "signature_at": signature_at, "policy": SCREENING_POLICY,
+        }, separators=(",", ":"))
+    return indexed
+
 
 
 def index_document(owner_id: str, document_id: str, generation: int, filename: str,
-                   data: bytes, digest: str, signature: str, started: float) -> dict[str, int]:
+                   data: bytes, digest: str, signature: str, started: float, version: int = 1) -> dict[str, int]:
     scope = (owner_id, document_id)
     token = str(uuid4())
     db = database()
@@ -475,22 +616,38 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
         with db:
             index_write(db, *scope)
             claim_index_generation(db, owner_id, document_id, generation)
-            existing = db.execute("SELECT chunks FROM indexed_documents WHERE owner=? AND document=? AND digest=? AND signature=?",
-                                  (*scope, digest, signature)).fetchone()
-            if existing and cached_index_valid(db, owner_id, document_id, existing["chunks"]):
-                return {"chunks": existing["chunks"]}
+            require_unrevoked(db, scope, digest, version)
+            existing = db.execute("""SELECT chunks, signature FROM indexed_documents
+                                   WHERE owner=? AND document=? AND digest=? AND document_version=?""",
+                                  (*scope, digest, version)).fetchone()
+            if existing:
+                signature_matches = existing["signature"] == signature
+                if not signature_matches:
+                    # The scan time changes on a retry, while the screened bytes and index settings stay the same.
+                    previous = existing["signature"].rsplit(", ", 4)
+                    current = signature.rsplit(", ", 4)
+                    signature_matches = (len(previous) == len(current) == 5
+                                         and current[2] == f'"scan:{SCREENING_POLICY}"'
+                                         and previous[0] == current[0] and previous[2:] == current[2:])
+                if signature_matches and cached_index_valid(db, owner_id, document_id, existing["chunks"]):
+                    if existing["signature"] != signature:
+                        db.execute("UPDATE indexed_documents SET signature=? WHERE owner=? AND document=?",
+                                   (signature, *scope))
+                    return {"chunks": existing["chunks"]}
             epoch = "floor(extract(epoch from clock_timestamp()))::bigint" if isinstance(db, PostgresIndex) else "unixepoch()"
-            inserted = db.execute(f"""INSERT INTO index_leases VALUES (?,?,?,?,{epoch}+?)
+            inserted = db.execute(f"""INSERT INTO index_leases
+                (owner, document, generation, token, expires_at, digest, document_version)
+                VALUES (?,?,?,?,{epoch}+?,?,?)
                 ON CONFLICT(owner, document) DO UPDATE SET generation=excluded.generation,
-                    token=excluded.token, expires_at=excluded.expires_at
+                    token=excluded.token, expires_at=excluded.expires_at, digest=excluded.digest, document_version=excluded.document_version
                 WHERE index_leases.generation < excluded.generation OR index_leases.expires_at <= {epoch}""",
-                (*scope, generation, token, INDEX_LEASE_SECONDS))
+                (*scope, generation, token, INDEX_LEASE_SECONDS, digest, version))
             if inserted.rowcount != 1:
                 raise HTTPException(409, "Document indexing is in progress")
     finally:
         db.close()
     try:
-        return build_index(scope, generation, token, filename, data, digest, signature, started)
+        return build_index(scope, generation, token, filename, data, digest, signature, started, version)
     finally:
         db = database()
         try:
@@ -501,7 +658,7 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
 
 
 def build_index(scope: tuple[str, str], generation: int, token: str, filename: str, data: bytes,
-                digest: str, signature: str, started: float) -> dict[str, int]:
+                digest: str, signature: str, started: float, version: int) -> dict[str, int]:
     owner_id, document_id = scope
     parse_started = time.monotonic()
     try:
@@ -522,6 +679,8 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
             if time.monotonic() >= deadline:
                 raise HTTPException(504, "Indexing timed out; try a smaller document",
                                     headers={"X-Index-Error": "embedding_failed"})
+            with closing(database()) as db:
+                require_unrevoked(db, scope, digest, version)
             try:
                 batch = embed([text for _, text in chunks[start:start + 32]])
             except HTTPException as error:
@@ -543,14 +702,15 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
                                    AND token=? AND expires_at > {epoch}""", (*scope, generation, token)).fetchone()
             if current is None:
                 raise HTTPException(409, "Indexing ownership expired or changed")
+            require_unrevoked(db, scope, digest, version)
             db.execute("DELETE FROM chunks WHERE owner=? AND document=?", (owner_id, document_id))
             db.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", [
                 (owner_id, document_id, i, source, text, vector_value(db, json.dumps(vector)), embedding_model())
                 for i, ((source, text), vector) in enumerate(zip(chunks, vectors, strict=True))])
-            db.execute("""INSERT INTO indexed_documents VALUES (?,?,?,?,?)
+            db.execute("""INSERT INTO indexed_documents (owner, document, digest, signature, chunks, document_version) VALUES (?,?,?,?,?,?)
                         ON CONFLICT(owner, document) DO UPDATE SET digest=excluded.digest,
-                        signature=excluded.signature, chunks=excluded.chunks""",
-                       (owner_id, document_id, digest, signature, len(chunks)))
+                        signature=excluded.signature, chunks=excluded.chunks, document_version=excluded.document_version""",
+                       (owner_id, document_id, digest, signature, len(chunks), version))
     finally:
         db.close()
     return {"chunks": len(chunks)}
@@ -579,8 +739,24 @@ class ConversationEntry(BaseModel):
     content: HistoryEntry
 
 
-class Question(BaseModel):
+ScreenedIdentity = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}:[1-9][0-9]{0,9}:[0-9]{1,19}$")]
+
+
+class ScreenedSources(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    screening: dict[Identifier, ScreenedIdentity] | None = Field(default=None, max_length=250)
+
+    def index_scope(self) -> tuple[str, list[str]]:
+        if self.screening is None:
+            return "", []
+        if not self.screening:
+            return "AND 1=0", []
+        keys = [f"{identifier}:{identity}" for identifier, identity in self.screening.items()]
+        placeholders = ",".join("?" for _ in keys)
+        return f"AND (i.document || ':' || i.digest || ':' || CAST(i.document_version AS TEXT) || ':' || CAST(g.generation AS TEXT)) IN ({placeholders})", keys
+
+
+class Question(ScreenedSources):
     owner_id: OwnerNamespace
     document_ids: list[Identifier] = Field(max_length=20)
     question: str = Field(min_length=1, max_length=4000)
@@ -588,14 +764,14 @@ class Question(BaseModel):
     history: list[HistoryEntry | ConversationEntry] = Field(default_factory=list, max_length=3)
 
 
-class IndexStatusRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class IndexStatusRequest(ScreenedSources):
     owner_id: OwnerNamespace
     document_ids: list[Identifier] = Field(min_length=1, max_length=100)
 
 
 @app.post("/index/status", dependencies=[Depends(authorize)])
 def index_status(request: IndexStatusRequest):
+    scope, identities = request.index_scope()
     placeholders = ",".join("?" for _ in request.document_ids)
     db = database()
     try:
@@ -605,23 +781,21 @@ def index_status(request: IndexStatusRequest):
             LEFT JOIN chunks c ON c.owner=i.owner AND c.document=i.document AND c.model=?
             WHERE i.owner=? AND i.document IN ({placeholders})
                 AND NOT EXISTS (SELECT 1 FROM deleted_documents d WHERE d.owner=i.owner AND d.document=i.document)
-                AND {PUBLISHED_GENERATION}
+                AND {published_generation(bool(scope))} {scope}
             GROUP BY i.document, g.generation, i.chunks, i.signature""",
-                          [embedding_model(), request.owner_id, *request.document_ids]).fetchall()
+                          [embedding_model(), request.owner_id, *request.document_ids, *identities]).fetchall()
     finally:
         db.close()
     return {"documents": {row["document"]: {"generation": row["generation"], "chunks": row["current_chunks"]}
                           for row in rows if row["chunks"] == row["current_chunks"]}}
 
 
-class ComparisonRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class ComparisonRequest(ScreenedSources):
     owner_id: OwnerNamespace
     document_ids: list[Identifier] = Field(min_length=2, max_length=5)
 
 
-class PreviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class PreviewRequest(ScreenedSources):
     owner_id: OwnerNamespace
     document_id: Identifier
     offset: int = Field(default=0, ge=0, le=10_000)
@@ -629,8 +803,7 @@ class PreviewRequest(BaseModel):
     excerpt: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
-class PassageSearchRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class PassageSearchRequest(ScreenedSources):
     owner_id: OwnerNamespace
     document_ids: list[Identifier] = Field(min_length=1, max_length=250)
     query: str = Field(min_length=2, max_length=120)
@@ -649,11 +822,12 @@ def search_passages(request: PassageSearchRequest, x_allow_provider: bool = Head
     bound = 1200 if semantic else 3000
     identifiers = ",".join("?" for _ in request.document_ids)
     fields = "document, position, source, content" + (", vector" if semantic else "")
+    scope, identities = request.index_scope()
     db = database()
     try:
         rows = db.execute(f"SELECT {fields} FROM chunks WHERE owner=? AND document IN ({identifiers}) "
-                          f"AND model=? AND {PUBLISHED_CHUNK} ORDER BY document, position LIMIT ?",
-                          [request.owner_id, *request.document_ids, embedding_model(), bound + 1]).fetchall()
+                          f"AND model=? AND {published_chunk(scope)} ORDER BY document, position LIMIT ?",
+                          [request.owner_id, *request.document_ids, embedding_model(), *identities, bound + 1]).fetchall()
     finally:
         db.close()
     if len(rows) > bound:
@@ -676,8 +850,9 @@ def search_passages(request: PassageSearchRequest, x_allow_provider: bool = Head
 
 @app.post("/preview", dependencies=[Depends(authorize)])
 def preview(request: PreviewRequest):
-    selection = [request.owner_id, request.document_id, embedding_model()]
-    where = f"owner=? AND document=? AND model=? AND {PUBLISHED_CHUNK}"
+    scope, identities = request.index_scope()
+    selection = [request.owner_id, request.document_id, embedding_model(), *identities]
+    where = f"owner=? AND document=? AND model=? AND {published_chunk(scope)}"
     offset = request.offset
     match = None
     db = database()
@@ -710,11 +885,12 @@ def compare(request: ComparisonRequest):
     if len(set(request.document_ids)) != len(request.document_ids):
         raise HTTPException(422, "Select distinct documents to compare")
     placeholders = ",".join("?" for _ in request.document_ids)
+    scope, identities = request.index_scope()
     db = database()
     try:
         rows = db.execute(f"""SELECT document, position, source, content FROM chunks
-            WHERE owner=? AND document IN ({placeholders}) AND model=? AND {PUBLISHED_CHUNK} ORDER BY document, position""",
-            [request.owner_id, *request.document_ids, embedding_model()]).fetchall()
+            WHERE owner=? AND document IN ({placeholders}) AND model=? AND {published_chunk(scope)} ORDER BY document, position""",
+            [request.owner_id, *request.document_ids, embedding_model(), *identities]).fetchall()
     finally:
         db.close()
     if {row["document"] for row in rows} != set(request.document_ids):
@@ -965,11 +1141,12 @@ def answer_question(request: Question, x_allow_provider: bool, x_required_model:
         placeholders = ",".join("?" for _ in request.document_ids)
         digest_filter = "" if scope is None else """AND EXISTS (
             SELECT 1 FROM indexed_documents i WHERE i.owner=chunks.owner AND i.document=chunks.document AND i.digest=?)"""
-        parameters = [request.owner_id, *request.document_ids, embedding_model()]
+        screened_scope, identities = request.index_scope()
+        parameters = [request.owner_id, *request.document_ids, embedding_model(), *identities]
         if scope is not None:
             parameters.append(scope["digest"])
         rows = db.execute(f"""SELECT * FROM chunks WHERE owner=? AND document IN ({placeholders})
-                          AND model=? AND {PUBLISHED_CHUNK} {digest_filter} ORDER BY document, position""", parameters).fetchall()
+                          AND model=? AND {published_chunk(screened_scope)} {digest_filter} ORDER BY document, position""", parameters).fetchall()
     finally:
         db.close()
     missing = sorted(set(request.document_ids) - {row["document"] for row in rows})

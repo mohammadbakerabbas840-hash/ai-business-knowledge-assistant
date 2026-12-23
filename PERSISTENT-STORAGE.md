@@ -32,12 +32,16 @@ The runtime pool opens up to four PostgreSQL connections per process. Transactio
    ```sql
    GRANT USAGE ON SCHEMA knowledge_index TO knowledge_index_runtime;
    GRANT SELECT, INSERT, UPDATE, DELETE
-     ON ALL TABLES IN SCHEMA knowledge_index TO knowledge_index_runtime;
+     ON knowledge_index.chunks, knowledge_index.deleted_documents,
+        knowledge_index.indexed_documents, knowledge_index.index_generations,
+        knowledge_index.index_leases, knowledge_index.provider_daily_reservations
+     TO knowledge_index_runtime;
+   GRANT SELECT, INSERT ON knowledge_index.screening_revocations TO knowledge_index_runtime;
    ```
 
    Configure `AI_INDEX_DSN` on FastAPI only. Use the direct host, `sslmode=verify-full`, and a trusted root certificate. The pool configures session settings, so use a direct connection endpoint. Keep the provider and embedding configuration as-is. [Neon pgvector](https://neon.com/docs/extensions/pgvector) · [R2 S3 compatibility](https://developers.cloudflare.com/r2/api/s3/api/)
 
-4. With the old FastAPI writers stopped, import the saved SQLite snapshot into an empty initialized target through `python ai-service/import_sqlite_index.py <saved-knowledge.sqlite>`. Set `AI_INDEX_DSN` for this process through a protected environment. The import preserves published chunks, generation counters and deletion tombstones. Outstanding leases and a nonempty destination abort the import. If the SQLite file is gone, recover originals first and use authorized reindexing.
+4. With the old FastAPI writers stopped, import the saved SQLite snapshot into an empty initialized target through `python ai-service/import_sqlite_index.py <saved-knowledge.sqlite>`. Set `AI_INDEX_DSN` for this process through a protected environment. The import preserves chunks, generation counters, deletion tombstones and screening revocations, including earlier inline detections. It discards prior clean receipts. Re-screen approved originals before reopening access. Run the import with a maintenance role authorized to lock the empty target, not by expanding the runtime role. Outstanding leases and a nonempty destination abort the import. If the SQLite file is gone, recover originals first and use authorized reindexing.
 5. Apply Laravel migrations with `php artisan migrate --force`. The additive migration records the disk on new documents. Run `php artisan documents:copy-storage` on the instance or isolated restore that can read the old local files. Run with `--apply` to copy and verify SHA-256 hashes before updating references. Repeat with `--after=<last-id>` for subsequent batches. Retain and restrict the source backup. For files that are already gone, upload the identical file through **Re-upload original**. The API checks ownership and the recorded hash before repairing the same document ID. If no recorded hash exists, recover from a trusted backup or handle the file as an authorized new upload.
 6. Roll out FastAPI with the PostgreSQL DSN, then Laravel web and workers with private storage settings, then Vercel for the recovery UI. Verify readiness, run `php artisan documents:audit-index` in bounded pages, and smoke-test authorized upload, preview, citation, spreadsheet analysis and recovery with synthetic fixtures before resuming writes.
 

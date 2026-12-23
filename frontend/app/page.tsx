@@ -41,6 +41,8 @@ type Document = {
   index_compatibility?: 'compatible' | 'reindex_required' | 'unknown';
   name: string;
   status: 'pending' | 'processing' | 'ready' | 'failed' | 'deleting';
+  screening_state?: 'pending' | 'clean' | 'infected' | 'unverified' | 'scanner_failed';
+  screening_eligible?: boolean;
   error: string | null;
   restricted?: boolean;
   version_number?: number;
@@ -151,9 +153,16 @@ export default function Workspace() {
   const t = (key: FeatureCopyKey) => translateFeature(locale, key);
   const documentStatusLabel = { pending: copy.pending, processing: copy.processing, failed: copy.failed,
     ready: t('Ready'), deleting: t('Deleting') };
-  const documentStatusText = (doc: Document) => doc.status === 'ready' && doc.index_compatibility === 'reindex_required'
-    ? t('Reindex required') : doc.status === 'ready' && doc.index_compatibility === 'unknown'
-      ? t('Index status unavailable') : documentStatusLabel[doc.status];
+  const documentStatusText = (doc: Document) => {
+    if (doc.status === 'deleting') return documentStatusLabel[doc.status];
+    if (doc.screening_state === 'infected') return t('Rejected by malware screening');
+    if (doc.screening_state === 'scanner_failed') return t('Malware screening failed');
+    if (doc.screening_eligible === false && doc.status === 'ready') return t('Malware screening required');
+    if (doc.status === 'ready' && doc.index_compatibility === 'reindex_required') return t('Reindex required');
+    if (doc.status === 'ready' && doc.index_compatibility === 'unknown') return t('Index status unavailable');
+    if (doc.status === 'ready' && doc.screening_state === 'unverified') return t('Ready for synthetic testing (unverified)');
+    return documentStatusLabel[doc.status];
+  };
   const numeric = new Intl.NumberFormat(interfaceFormattingLocale(locale));
   const memberRoleLabel = { owner: t('Owner'), manager: t('Manager'), member: t('Member') };
 
@@ -564,7 +573,7 @@ export default function Workspace() {
     });
   }
 
-  const ready = selected.filter(id => documents.some(doc => doc.id === id && doc.status === 'ready'
+  const ready = selected.filter(id => documents.some(doc => doc.id === id && doc.status === 'ready' && doc.screening_eligible !== false
     && doc.index_compatibility !== 'reindex_required' && doc.index_compatibility !== 'unknown'));
   const hasArchivedSelection = documents.some(doc => !!doc.superseded_at && selected.includes(doc.id));
   const today = new Date().toISOString().slice(0, 10);
@@ -573,6 +582,7 @@ export default function Workspace() {
   const needsSources = selected.length === 0 && documentPrompts.some(prompt => question.trim() === t(prompt));
   const chatBlocked = needsSources || selected.length !== ready.length || hasArchivedSelection || hasUnavailableSelection || chatUploads.length > 0;
   const isUsableSource = (doc: Document) => doc.status === 'ready' && !doc.superseded_at
+    && doc.screening_eligible !== false
     && doc.index_compatibility !== 'reindex_required' && doc.index_compatibility !== 'unknown'
     && doc.publication_state !== 'draft' && (!doc.expires_on || doc.expires_on >= today);
   const visibleDocuments = documents.filter(doc => (!baseFilter || String(doc.knowledge_base_id) === baseFilter)
@@ -660,7 +670,7 @@ export default function Workspace() {
       setBaseFilter('');
       setDocumentSearch('');
       setDocumentStatus('');
-      setSelected(document.status === 'ready' ? [document.id] : []);
+      setSelected(isUsableSource(document) ? [document.id] : []);
       if (document.superseded_at) setShowPrevious(true);
       setView('documents');
     } else if (kind === 'knowledge_bases') {
@@ -1087,7 +1097,7 @@ export default function Workspace() {
         </section>}
         {libraryLoading ? <div className="loadingSkeleton" role="status"><span className="visuallyHidden">{t("Loading workspace totals…")}</span></div> : <dl className="overviewMetrics">
           <div><dt>{t("Documents")}</dt><dd>{numeric.format(documents.filter(item => !item.superseded_at).length)}</dd></div>
-          <div><dt>{t("Ready to query")}</dt><dd>{numeric.format(documents.filter(item => !item.superseded_at && item.status === 'ready'
+          <div><dt>{t("Ready to query")}</dt><dd>{numeric.format(documents.filter(item => !item.superseded_at && item.status === 'ready' && item.screening_eligible !== false
             && item.publication_state !== 'draft' && (!item.expires_on || item.expires_on >= today)).length)}</dd></div>
           <div><dt>{t("Processing")}</dt><dd>{numeric.format(documents.filter(item => item.status === 'pending' || item.status === 'processing').length)}</dd></div>
           <div><dt>{t("Knowledge bases")}</dt><dd>{numeric.format(bases.length)}</dd></div>
@@ -1102,7 +1112,7 @@ export default function Workspace() {
           <section><h2>{t("Recently uploaded")}</h2>
             {documents.length ? <ul>{[...documents].sort((a, b) => b.id - a.id).filter(item => !item.superseded_at).slice(0, 5).map(item => <li key={item.id}>
               <FileMark name={item.name} />
-              {item.status === 'ready' ? <button type="button" disabled={!!busy} title={t('Preview document')}
+              {item.status === 'ready' && item.screening_eligible !== false ? <button type="button" disabled={!!busy} title={t('Preview document')}
                 onClick={() => setPreviewTarget({ id: item.id })}><bdi>{item.name}</bdi></button> : <bdi>{item.name}</bdi>}
               <span className={'status ' + item.status}>{documentStatusText(item)}</span>
             </li>)}</ul> : <p className="muted">{t("Upload a document and wait for it to become ready before asking a question.")}</p>}
@@ -1329,7 +1339,7 @@ export default function Workspace() {
         onOpen={(kind, id) => void run('open-search-result', () => openSearchResult(kind, id))} />}
       {view === 'comparison' && comparison && <DocumentComparison report={comparison} busy={!!busy} onClose={() => setComparison(null)} onExport={() => exportComparison(comparison)} />}
       {view === 'spreadsheet' && <SpreadsheetWorkspace key={organization}
-        documents={documents.filter(item => item.status === 'ready' && !item.superseded_at
+        documents={documents.filter(item => item.status === 'ready' && item.screening_eligible !== false && !item.superseded_at
           && item.publication_state !== 'draft' && (!item.expires_on || item.expires_on >= today) && /\.(csv|xlsx)$/i.test(item.name))}
         request={(id, options) => api<SpreadsheetResult>('/documents/' + id + '/spreadsheet-analysis', token, 'POST', options, organization)}
         downloadPdf={async (id, options) => {
@@ -1563,14 +1573,14 @@ export default function Workspace() {
       {documents.some(doc => doc.superseded_at) && <label className="restrictUploads">
         <input type="checkbox" checked={showPrevious} onChange={event => setShowPrevious(event.target.checked)} />{t("Show previous versions")}</label>}
       <div className={'documentGrid' + (gridDocuments ? ' documentTiles' : '')}>{visibleDocuments.map(doc => <div className="document" key={doc.id}>
-        <label><input type="checkbox" disabled={doc.status !== 'ready' || !!busy || (ready.length >= 20 && !selected.includes(doc.id))} checked={selected.includes(doc.id)} onChange={event => setSelected(current => event.target.checked ? [...current, doc.id] : current.filter(id => id !== doc.id))} /><FileMark name={doc.name} /><span dir="auto">{ready.includes(doc.id) ? `${ready.indexOf(doc.id) + 1}. ` : ''}{doc.name}</span></label>
+        <label><input type="checkbox" disabled={doc.status !== 'ready' || doc.screening_eligible === false || !!busy || (ready.length >= 20 && !selected.includes(doc.id))} checked={selected.includes(doc.id)} onChange={event => setSelected(current => event.target.checked ? [...current, doc.id] : current.filter(id => id !== doc.id))} /><FileMark name={doc.name} /><span dir="auto">{ready.includes(doc.id) ? `${ready.indexOf(doc.id) + 1}. ` : ''}{doc.name}</span></label>
         <span className={'status ' + doc.status}>{documentStatusText(doc)}</span>
         {doc.publication_state === 'draft' && <span className="status">{t("Draft")}</span>}
         {doc.expires_on && <span className="status">{doc.expires_on < today ? (t("Expired") + " ") : (t("Expires") + " ")}{doc.expires_on}</span>}
         {(doc.folder || !!doc.tags?.length) && <p className="muted" dir="auto">{[doc.folder, ...(doc.tags ?? [])].filter(Boolean).join(' · ')}</p>}
         {doc.version_series && <span className="status">{t("Version")}{' '}{numeric.format(doc.version_number ?? 1)}{doc.superseded_at ? (" " + t("· Archived")) : ''}</span>}
-        {doc.status === 'ready' && <button type="button" onClick={() => setPreviewTarget({ id: doc.id })}>{t("Preview document")}</button>}
-        {doc.status !== 'deleting' && <OriginalDownloadButton state={downloadStates[doc.id]} locale={locale}
+        {doc.status === 'ready' && doc.screening_eligible !== false && <button type="button" onClick={() => setPreviewTarget({ id: doc.id })}>{t("Preview document")}</button>}
+        {doc.status !== 'deleting' && doc.screening_eligible !== false && <OriginalDownloadButton state={downloadStates[doc.id]} locale={locale}
           download={() => void downloadOriginal(doc.id)} />}
         {organization && doc.status === 'ready' && <button type="button" onClick={() => setDiscussionId(doc.id)}>{t("Discuss document")}</button>}
         {organization && doc.status === 'ready' && <button type="button" onClick={() => {
@@ -1590,7 +1600,7 @@ export default function Workspace() {
         </ul>}
         {mayManage && doc.status === 'ready' && !doc.superseded_at && doc.publication_state !== 'draft' && <button type="button" disabled={!!busy}
           onClick={() => { revisionTarget.current = doc.id; revisionInput.current?.click(); }}>{t("Upload revision")}</button>}
-        {mayManage && doc.status === 'ready' && doc.publication_state === 'draft' && <button type="button" disabled={!!busy}
+        {mayManage && doc.status === 'ready' && doc.screening_eligible !== false && doc.publication_state === 'draft' && <button type="button" disabled={!!busy}
           onClick={() => void run('publish', async () => {
             await api('/documents/' + doc.id + '/publish', token, 'POST', undefined, organization);
             setDocuments(await allPages<Document>('/documents?verify_index=1', token, organization));
@@ -1637,7 +1647,7 @@ export default function Workspace() {
           <button type="button" disabled={!!busy} onClick={() => setAccessDraft(null)}>{t("Cancel")}</button>
         </form>}
         {doc.error && <p className="muted" dir="auto">{translateInterfaceValue(locale, doc.error)}</p>}
-        {mayManage && ['failed', 'ready'].includes(doc.status) && <button type="button" disabled={!!busy}
+        {mayManage && doc.screening_state !== 'infected' && ['failed', 'ready'].includes(doc.status) && <button type="button" disabled={!!busy}
           onClick={() => doc.error === missingOriginal ? reuploadOriginal(doc.id) : retryIndex(doc.id)}>
           {doc.error === missingOriginal ? t('Re-upload original') : doc.status === 'failed' ? t("Retry indexing") : t("Reindex")}</button>}
         {mayManage && <button type="button" className="remove" disabled={!!busy} onClick={() => {

@@ -135,6 +135,7 @@ def measure(split, variant="combined", chunk_chars=1200, overlap_chars=150, evid
     fixture = []
     with TemporaryDirectory() as data, patch.dict(os.environ, {
         "AI_MODE": "local", "AI_SERVICE_TOKEN": "synthetic-test-token", "AI_DATA_DIR": data,
+        "APP_ENV": "testing", "DOCUMENT_SCREENING_MODE": "synthetic-local",
         "RAG_CHUNK_CHARS": str(chunk_chars), "RAG_OVERLAP_CHARS": str(overlap_chars),
         "RAG_KEYWORD_MODE": "multilingual" if variant in {"combined", "lexical"} else "baseline",
         "RAG_SCREEN_INSTRUCTIONS": "true" if variant in {"combined", "screen"} else "false",

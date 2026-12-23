@@ -89,6 +89,8 @@ jobs:
     env:
       COMPOSE_PROJECT_NAME: knowledge-smoke
       AI_MODE: local
+      APP_ENV: local
+      DOCUMENT_SCREENING_MODE: synthetic-local
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v6

@@ -19,7 +19,7 @@ class ReleaseController extends Controller
             $protocol = $upstream['protocol'] ?? null;
             if (is_string($protocol) && preg_match('/\A[1-9][0-9]{0,3}\z/', $protocol)) {
                 $services['fastapi'] = ['revision' => $this->revision($upstream['revision'] ?? null), 'protocol' => $protocol];
-                $status = $protocol === AiService::PROTOCOL ? 'compatible' : 'incompatible';
+                $status = $ai->compatibleRelease($upstream) ? 'compatible' : 'incompatible';
             }
         } catch (Throwable) {
             // This public probe reports only a fixed failure state.

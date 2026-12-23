@@ -63,7 +63,7 @@ Artisan::command('documents:recover-indexing {--apply : Mark expired processing 
     $count = DB::transaction(function () use ($expired, $ids) {
         $documents = $expired->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
         foreach ($documents as $document) {
-            $document->update(['status' => 'failed', 'index_started_at' => null,
+            $document->update([...Document::resetScreening('unverified'), 'status' => 'failed', 'index_started_at' => null,
                 'error' => 'Indexing was interrupted. Retry the document to finish processing.']);
             app(WorkspaceNotifications::class)->document($document, 'document_index_failed');
         }
@@ -79,6 +79,24 @@ Artisan::command('documents:recover-indexing {--apply : Mark expired processing 
 })->purpose('Recover interrupted indexing without publishing or requeueing documents');
 
 Schedule::command('documents:recover-indexing --apply')->everyFiveMinutes()->withoutOverlapping(10);
+
+Artisan::command('documents:recover-screening-revocations', function (AiService $ai): int {
+    $failed = 0;
+    $pending = Document::where('screening_state', 'infected')->where('screening_revocation_pending', true)
+        ->orderBy('id')->limit(50)->get();
+    foreach ($pending as $document) {
+        try {
+            $ai->revokeScreening($document);
+        } catch (Throwable) {
+            $failed++;
+        }
+    }
+    $this->info(($pending->count() - $failed).' revocations reconciled, '.$failed.' still pending.');
+
+    return $failed === 0 ? 0 : 1;
+})->purpose('Reconcile pending index revocations without re-screening or indexing');
+
+Schedule::command('documents:recover-screening-revocations')->everyFiveMinutes()->withoutOverlapping(10);
 
 Artisan::command('documents:audit-index {--after=0 : Start after this document ID}', function (AiService $ai): int {
     $cursor = filter_var($this->option('after'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);

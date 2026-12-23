@@ -117,7 +117,7 @@ class WorkspaceSearchController extends Controller
 
     private function filteredDocuments(Workspace $workspace, array $data): Builder
     {
-        return $workspace->documents()
+        return $workspace->documents()->screened()
             ->when(isset($data['file_type']), fn ($query) => $query->whereRaw('LOWER(name) LIKE ?', ['%.'.$data['file_type']]))
             ->when(isset($data['knowledge_base_id']), fn ($query) => $query->where('knowledge_base_id', $data['knowledge_base_id']))
             ->when(isset($data['from']), fn ($query) => $query->whereDate('created_at', '>=', $data['from']))

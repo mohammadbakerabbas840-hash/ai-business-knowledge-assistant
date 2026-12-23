@@ -1,4 +1,4 @@
-export const protocol = '1';
+export const protocol = '2';
 
 export function revision(value) {
   return typeof value === 'string' && /^[0-9a-f]{7,40}$/.test(value) ? value : 'unidentified';

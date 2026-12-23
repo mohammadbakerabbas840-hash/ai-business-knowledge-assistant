@@ -1,5 +1,50 @@
 # AI Business Knowledge Assistant production readiness review
 
+## Phase A independent review follow-up - 23 December 2026
+
+**Local review candidate only. Hosted release remains NO-GO.** No Phase B work. The earlier Phase A results below are historical.
+
+The previous index marker could not record a first-upload detection without a published row. It also failed to cancel a concurrent lease, and Laravel could disregard a detection after a retry changed the generation. Regression fixtures reproduced these failures. The new durable identity is workspace namespace, document ID, original SHA-256 and version. A detection from ingestion or spreadsheet analysis persists without a chunk row, cancels matching leases, prevents cache reuse and publication, and blocks later retries of that original. Unrelated versions, bytes and tenants retain independent eligibility. Laravel locks the matching original, records organization indexing failure activity inside the transaction and tracks pending upstream acknowledgements. Recovery is idempotent.
+
+A restored version column inconsistent with the scan signature and an earlier inline revocation lost on upgrade both failed focused checks before correction. Policy `clamav-instream-v3` binds version inside the stored signature as well as the request selector. The PostgreSQL upgrade, SQLite upgrade and SQLite import preserve earlier inline denials. A separate import test verifies that a denial without a published row also survives. Strict scanner readiness now checks fresh signature metadata in addition to PING. Stale or future signatures cannot produce a new clean receipt. A failed scanner call does not retroactively revoke an unexpired receipt; a positive detection does.
+
+| Final local verification | Evidence |
+| --- | --- |
+| Laravel | SQLite: 107 passed, 1,169 assertions, 15 PostgreSQL-only skips. PostgreSQL: 122 passed, 1,275 assertions, zero skips with overlap barriers enabled. Targeted Pint passed. |
+| Offline Linux | 203 passed and 4 database-dependent tests skipped. The 4 ran separately on disposable pgvector databases (3 persistence, lease and budget tests; 1 import test). The baseline-to-current PostgreSQL upgrade preserved a seeded inline marker. |
+| Strict Docker | Actual Laravel database queue and FastAPI on a private network, synthetic organization, TCP scanner fixture. Clean: Ready, exact download digest, cited answer, deletion. Infected: failed, download/retry denied, chat rejected, deletion allowed. |
+| Frontend | Production build and 2 release checks passed. Audit: 65 shell and 664 feature keys, no missing keys or untranslated candidates. |
+| Offline retrieval | Development and held-out gates each 100/100 with 100% citation precision and recall, 30/30 abstentions and 10/10 cross-owner denials. Eight additional holdouts passed 68/68 with zero unsupported answers. |
+
+One earlier Linux run missed the existing eight-second parser socket startup bound on a Windows bind mount. One copy-to-Linux rerun returned 422 in the synthetic CV assessment. The latter did not reproduce after adding an explicit upload assertion. Subsequent complete Linux runs passed without extending deadlines. Neither intermittent failure is attributed to a confirmed root cause. The PostgreSQL test invocation without the opt-in barrier flag correctly failed on skips; the final run included the flag.
+
+A committed denial blocks new eligible index reads and publication. It cannot undo already returned bytes or an in-flight external operation. There is no atomic commit across the two stores. If the ledger write fails and Laravel never receives the detection, or a restore loses both records, automated reconciliation is not guaranteed. Keep affected routes closed for incident review. Before any rollout, apply the [coordinated upgrade](OPERATIONS-RUNBOOK.md#document-quarantine-and-legacy-re-screening), verify restricted grants, reconcile denials, and qualify real scanner signatures and operations. The existing parser isolation and Pillow security gates remain open.
+
+## Document quarantine Phase A
+
+The isolated `security/document-quarantine` branch starts from `a346ba4`. Laravel now records verification state on each original version and generation. Strict mode rejects unverified originals and index records. FastAPI scans before parsing or embeddings, supplies a clean receipt through the authenticated internal response, and filters index results against the receipt identity. Old SQLite imports are deliberately unverified. A detection is terminal for ordinary retries. The operator re-screening and migration rollback procedures are in the [operations runbook](OPERATIONS-RUNBOOK.md#document-quarantine-and-legacy-re-screening).
+
+The synthetic Laravel and FastAPI Docker smoke passed clean and infected workflows using a TCP scanner fixture. Clean content became Ready, returned an exact download and cited answer, and was deletable. Rejected content remained quarantined and could neither be downloaded, retried, nor used in chat. Laravel passed 96 SQLite tests with 1,101 assertions and 15 PostgreSQL-only skips. The focused Laravel PostgreSQL run passed 20 tests and 158 assertions, including migration rollback and the existing overlapping transaction checks. The Python suite passed 189 tests with four pgvector-only skips. The four PostgreSQL vector, leasing, budget, and legacy import tests passed in separate disposable databases. The frontend production build, bilingual translation audit, and Pint passed. The scanner fixture simulated ClamAV verdicts and timeout behavior. Real ClamAV qualification, signature freshness, the hosted parser boundary, and the unchanged Pillow security gate remain release requirements. Public hosting remains **NO-GO**.
+
+## Earlier Phase A correction review - 23 December 2026
+
+Protocol 2 compares effective screening mode, policy and age limits. Strict requests use the versioned private route, so an older server cannot process a request after a successful compatibility check against a different instance. New clean receipts use a seven-day validity window and require scanner metadata no more than 24 hours old at issuance. The signature age defaults are provisional until a real ClamAV environment has been qualified. An ordinary scanner outage leaves existing valid receipts eligible until they expire.
+
+Positive spreadsheet detections fence the matching FastAPI index entry and persist quarantine in Laravel regardless of whether the initiating user still has access. The recovery command reconciles pending index revocations without re-indexing or consuming provider quota. Reports and conversations persist exact source digest and version provenance. Current screening and index eligibility are rechecked before releasing or saving derived content. Historical references missing that provenance remain withheld. A same-version re-screen can restore access only to content bound to the same original bytes.
+
+| Local verification | Result |
+| --- | --- |
+| Laravel SQLite | 104 passed, 1,150 assertions, 15 PostgreSQL-only skips |
+| Laravel against isolated PostgreSQL | 119 passed, 1,256 assertions, zero skips |
+| Offline Linux Python | 199 passed. Four database-dependent cases skipped in the main run and passed in separate isolated pgvector runs. The final targeted rerun passed 21 cases, including malformed provenance recovery |
+| Offline RAG | Frozen 100/100, 100% citation precision and recall, 30/30 correct abstentions, 10/10 cross-owner denials. Eight additional suites passed 68/68 with zero unsupported answers |
+| Frontend | Production build, both release tests and bilingual audit passed. Zero unresolved candidates across 65 shell and 664 feature keys |
+| Strict local Docker | Clean fixture passed indexing, SHA-256 download, citation and deletion. The infected fixture remained quarantined, denied download, retry and chat, and was deletable. The scanner was a TCP fixture |
+
+
+Cross-service revocation uses independently committed stores and an idempotent reconciliation step. It cannot retract bytes delivered before revocation. Expired receipts require an authorized re-screen. Leave access closed during mixed-version rollout, rollback and inconsistent restores. The coordinated procedure is documented in the [operations runbook](OPERATIONS-RUNBOOK.md#document-quarantine-and-legacy-re-screening).
+
+
 ## Oracle ARM64 and Vercel hosting target
 
 **Hosting remains NO-GO.** Oracle's published home-region allowance covers the proposed single A1 Flex VM and storage allocation. Docker registry inspection confirmed a `linux/arm64` manifest for all eight references in the target build and runtime (`node:24-slim`, `php:8.5-cli`, `php:8.5-fpm`, `composer:2`, `python:3.14-slim`, `postgres:17`, the pinned nginx index and `caddy:2-alpine`). The PyPI audit found 31 universal wheels and Linux CPython 3.14 ARM64 wheels for the other five locked packages. The frontend lock includes ARM64 SWC, Sharp and libvips. These checks establish artifact availability and do not qualify a native target runtime.

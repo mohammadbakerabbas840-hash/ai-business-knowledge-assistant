@@ -86,7 +86,7 @@ def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_pat
     monkeypatch.setenv("AI_GENERATION_PROVIDER", "gemini")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("AI_SERVICE_TOKEN", "fixture-service-token")
-    monkeypatch.setenv("REQUIRE_MALWARE_SCAN", "false")
+    monkeypatch.setattr(main, "scan_document", lambda _content: int(__import__("time").time()))
     monkeypatch.setenv("PARSER_SOCKET", "")
     calls = []
     evidence = "Annual leave is 20 days."

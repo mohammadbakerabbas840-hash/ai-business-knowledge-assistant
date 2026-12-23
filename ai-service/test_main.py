@@ -29,6 +29,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai-credential")
     monkeypatch.setenv("AI_SERVICE_TOKEN", "test-secret")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "scan_document", lambda _content: int(__import__("time").time()))
     monkeypatch.setattr(main, "embed", lambda texts: [[1.0, 0.0] for _ in texts])
     return TestClient(main.app, headers={"X-Service-Token": "test-secret", "X-Personal-Provider-Consent": "true"})
 
@@ -212,9 +213,9 @@ def test_general_gemini_request_has_no_document_schema():
 def test_internal_release_metadata_requires_service_auth_and_omits_configuration(client, monkeypatch):
     monkeypatch.setenv("RELEASE_REVISION", "aabbccd")
     assert client.get("/version", headers={"X-Service-Token": "wrong"}).status_code == 401
-    assert client.get("/version").json() == {"revision": "aabbccd", "protocol": "1"}
+    assert client.get("/version").json() == {"revision": "aabbccd", "protocol": "2", "quarantine": main.screening_contract()}
     monkeypatch.setenv("RELEASE_REVISION", "synthetic-private-value")
-    assert client.get("/version").json() == {"revision": "unidentified", "protocol": "1"}
+    assert client.get("/version").json() == {"revision": "unidentified", "protocol": "2", "quarantine": main.screening_contract()}
     assert client.get("/models", headers={"X-Knowledge-Protocol": "99"}).status_code == 409
 
 
@@ -252,7 +253,8 @@ def test_general_stream_reports_provider_failures_without_repeating_generation(c
 
 def test_fictional_cv_assessment_uses_rubric_and_verified_evidence(client, monkeypatch):
     excerpt = "The fictional applicant maintained three project dashboards."
-    upload(client, text=excerpt)
+    indexed = upload(client, text=excerpt)
+    assert indexed.status_code == 200, indexed.text
 
     def provider(_operation, payload):
         assert "state the rubric" in payload["messages"][0]["content"]
@@ -263,7 +265,7 @@ def test_fictional_cv_assessment_uses_rubric_and_verified_evidence(client, monke
     monkeypatch.setattr(main, "provider", provider)
     response = client.post("/chat", json={"owner_id": "1", "document_ids": ["1"],
         "question": "Assess this fictional CV using dashboard maintenance as a rubric criterion."})
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     assert response.json()["sources"][0]["excerpt"] == excerpt
 
 

@@ -6,10 +6,14 @@ use App\Models\BusinessReport;
 use App\Models\Document;
 use App\Models\Organization;
 use App\Models\User;
+use DateTimeImmutable;
 use Generator;
 use GuzzleHttp\Psr7\Exception\TimeoutException;
 use GuzzleHttp\Psr7\Utils;
+use Illuminate\Http\Client\HttpClientException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
@@ -22,7 +26,7 @@ class AiService
 
     public const LOCAL_MODEL = 'local-excerpts';
 
-    public const PROTOCOL = '1';
+    public const PROTOCOL = '2';
 
     private function client(bool $sendProtocol = true): PendingRequest
     {
@@ -35,11 +39,17 @@ class AiService
             throw new RuntimeException('The AI service URL must be an HTTP or HTTPS origin.');
         }
 
-        return Http::baseUrl(rtrim($url, '/'))->acceptJson()->withoutRedirecting()
+        $prefix = $sendProtocol && Document::requiresScreening() ? '/quarantine/v2' : '';
+
+        return Http::baseUrl(rtrim($url, '/').$prefix)->acceptJson()->withoutRedirecting()
             ->withHeaders([
                 'X-Service-Token' => config('ai.token'),
                 'X-Request-Id' => request()->attributes->get('request_id') ?? (string) Str::uuid(),
-                ...($sendProtocol ? ['X-Knowledge-Protocol' => self::PROTOCOL] : []),
+                ...($sendProtocol ? [
+                    'X-Knowledge-Protocol' => self::PROTOCOL,
+                    'X-Quarantine-Contract' => json_encode(Document::screeningContract(), JSON_THROW_ON_ERROR),
+                    'X-Expected-Revision' => (string) config('app.release_revision'),
+                ] : []),
             ])
             ->connectTimeout(5)->timeout(300);
     }
@@ -50,27 +60,89 @@ class AiService
         $protocol = $response->header('X-Knowledge-Protocol');
 
         return $response->successful() && $response->json('status') === 'ready'
-            && ($protocol === '' || $protocol === self::PROTOCOL);
+            && $protocol === self::PROTOCOL && $this->matchesContract($response->json('quarantine'));
     }
 
     public function release(): array
     {
         $response = $this->client(sendProtocol: false)->connectTimeout(2)->timeout(4)->get('/version');
 
-        return $response->successful() ? $response->json() : [];
+        $payload = $response->json();
+
+        return $response->successful() && is_array($payload) ? $payload : [];
     }
 
-    /** @param list<string> $documentIds */
+    public function compatibleRelease(array $release): bool
+    {
+        $revision = config('app.release_revision');
+
+        return ($release['protocol'] ?? null) === self::PROTOCOL
+            && ($revision === null || $revision === '' || ($release['revision'] ?? null) === $revision)
+            && $this->matchesContract($release['quarantine'] ?? null);
+    }
+
+    private function matchesContract(mixed $contract): bool
+    {
+        if (! is_array($contract)) {
+            return false;
+        }
+
+        $local = Document::screeningContract();
+        ksort($contract);
+        ksort($local);
+
+        return $contract === $local;
+    }
+
+    private function requireScreeningService(): void
+    {
+        if (Document::requiresScreening()) {
+            abort_unless($this->compatibleRelease($this->release()), 503, 'Incompatible document screening service.');
+        }
+    }
+
+    /** @param array<int, int|string> $ids */
+    private function screeningSelection(string $owner, array $ids): array
+    {
+        if (! Document::requiresScreening() || $ids === []) {
+            return [];
+        }
+
+        $documents = str_starts_with($owner, 'org-')
+            ? Document::where('organization_id', substr($owner, 4))
+            : Document::whereNull('organization_id')->where('user_id', $owner);
+        $screened = $documents->whereIn('id', $ids)->screened()->get(['id', 'sha256', 'version_number', 'index_generation'])
+            ->mapWithKeys(fn (Document $document): array => [$document->id => $document->sha256.':'.$document->version_number.':'.$document->index_generation]);
+
+        return ['screening' => (object) $screened->all()];
+    }
+
     public function indexStatus(string $owner, array $documentIds): array
     {
         $documents = $this->client()->timeout(10)->post('/index/status', [
-            'owner_id' => $owner, 'document_ids' => $documentIds,
+            'owner_id' => $owner, 'document_ids' => $documentIds, ...$this->screeningSelection($owner, $documentIds),
         ])->throw()->json('documents');
         if (! is_array($documents)) {
             throw new RuntimeException('Invalid index status response.');
         }
 
         return $documents;
+    }
+
+    /** @param list<int> $ids */
+    public function verifyScreenedIndex(Workspace $workspace, array $ids): void
+    {
+        if (! Document::requiresScreening() || $ids === []) {
+            return;
+        }
+        foreach (array_chunk($ids, 100) as $batch) {
+            try {
+                $entries = $this->indexStatus($workspace->indexOwner(), array_map('strval', $batch));
+            } catch (HttpClientException|RuntimeException) {
+                abort(503);
+            }
+            abort_unless(array_diff($batch, array_keys($entries)) === [], 409, __('This original is quarantined pending malware screening.'));
+        }
     }
 
     public function renderReport(BusinessReport $draft): string
@@ -88,6 +160,7 @@ class AiService
 
     public function ingest(Document $document, ?int $actor = null, bool $qualificationReindex = false): array
     {
+        $this->requireScreeningService();
         $stream = app(DocumentStorage::class)->verifiedRead($document);
         try {
             $owner = Workspace::indexNamespace($document->user_id, $document->organization_id);
@@ -102,12 +175,26 @@ class AiService
                 }
             }
 
-            return $this->client()->withHeaders($policy)->attach('file', $stream, $document->name)
+            $hash = hash_init('sha256');
+            hash_update_stream($hash, $stream);
+            $digest = hash_final($hash);
+            rewind($stream);
+            $response = $this->client()->withHeaders($policy)->attach('file', $stream, $document->name)
                 ->post('/documents', [
                     'owner_id' => $owner, 'document_id' => (string) $document->id,
                     'generation' => (string) $document->index_generation,
+                    'version' => (string) $document->version_number,
                 ])
-                ->throw()->json();
+                ->throw();
+            $proof = $response->header('X-Document-Screening');
+            $screening = $this->screeningVerdict($document, $owner, $digest, $proof);
+
+            return ['chunks' => $response->json('chunks'), 'screening' => $screening, 'sha256' => $digest];
+        } catch (RequestException $error) {
+            if (isset($digest)) {
+                $this->recordDetection($document, $digest, $error, indexing: true);
+            }
+            throw $error;
         } finally {
             if (is_resource($stream)) {
                 fclose($stream);
@@ -115,20 +202,124 @@ class AiService
         }
     }
 
+    /** @return array<string, int|string|DateTimeImmutable|null> */
+    private function screeningVerdict(Document $document, string $owner, string $digest, string $proof): array
+    {
+        if ($proof === '' && ! Document::requiresScreening()) {
+            return Document::resetScreening('unverified');
+        }
+
+        $receipt = strlen($proof) <= 500 ? json_decode($proof, true) : null;
+        $timestamp = is_array($receipt) ? ($receipt['scanned_at'] ?? null) : null;
+        $scannedAt = is_string($timestamp) && preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$/D', $timestamp)
+            ? DateTimeImmutable::createFromFormat(DATE_ATOM, $timestamp) : false;
+        if (! is_array($receipt) || ($receipt['owner'] ?? null) !== $owner
+            || ($receipt['document_id'] ?? null) !== (string) $document->id
+            || ($receipt['sha256'] ?? null) !== $digest
+            || ($receipt['generation'] ?? null) !== $document->index_generation
+            || ($receipt['version'] ?? null) !== (int) $document->version_number
+            || ($receipt['policy'] ?? null) !== Document::SCREENING_POLICY
+            || $scannedAt === false || $scannedAt->format(DATE_ATOM) !== $timestamp || $scannedAt > now()
+            || $scannedAt <= now()->subSeconds(config('ai.receipt_max_age'))
+            || ! is_int($receipt['signature_at'] ?? null) || $receipt['signature_at'] > $scannedAt->getTimestamp()
+            || $receipt['signature_at'] < $scannedAt->getTimestamp() - config('ai.signature_max_age')) {
+            throw new RuntimeException('Invalid document screening verdict.');
+        }
+
+        return [
+            'screening_state' => 'clean', 'screened_sha256' => $digest,
+            'screened_generation' => $document->index_generation, 'screened_version' => (int) $document->version_number,
+            'screened_at' => $scannedAt, 'screening_policy' => Document::SCREENING_POLICY,
+            'screening_signature_at' => $receipt['signature_at'],
+        ];
+    }
+
     public function analyzeSpreadsheet(Document $document, array $options): array
     {
+        $this->requireScreeningService();
         $stream = app(DocumentStorage::class)->verifiedRead($document);
         try {
+            $digest = $document->sha256;
+            if ($digest === null) {
+                $hash = hash_init('sha256');
+                hash_update_stream($hash, $stream);
+                $digest = hash_final($hash);
+                rewind($stream);
+            }
             $result = $this->client()->timeout(55)->attach('file', $stream, $document->name)
-                ->post('/spreadsheet-analysis', array_filter($options, fn ($value) => $value !== null))->throw()->json();
+                ->post('/spreadsheet-analysis', array_filter($options + [
+                    'screening_identity' => json_encode([...$this->screeningIdentity($document), 'sha256' => $digest], JSON_THROW_ON_ERROR),
+                ], fn ($value) => $value !== null))->throw()->json();
             abort_unless(is_array($result) && isset($result['sheet'], $result['columns'], $result['rows']), 502);
 
             return $result;
+        } catch (RequestException $error) {
+            $this->recordDetection($document, $digest, $error, indexing: false);
+            throw $error;
         } finally {
             if (is_resource($stream)) {
                 fclose($stream);
             }
         }
+    }
+
+    private function recordDetection(Document $source, string $digest, RequestException $error, bool $indexing): void
+    {
+        if ($error->response->status() !== 422 || $error->response->header('X-Index-Error') !== 'malware_detected') {
+            return;
+        }
+        $pending = $error->response->header('X-Screening-Revoked') !== 'true';
+        $infected = DB::transaction(function () use ($source, $digest, $pending, $indexing) {
+            // A retry may have advanced the generation while the same bytes were being scanned.
+            $record = Document::whereKey($source->id)->where('organization_id', $source->organization_id)
+                ->where('user_id', $source->user_id)->where('version_number', $source->version_number)
+                ->where('status', '!=', 'deleting')->lockForUpdate()->first();
+            if ($record === null || ($record->sha256 !== null && $record->sha256 !== $digest)) {
+                return null;
+            }
+            if ($record->sha256 === null && ($source->sha256 !== null || $record->path !== $source->path
+                || $record->storage_disk !== $source->storage_disk || $record->index_generation !== $source->index_generation)) {
+                return null;
+            }
+            $record->update([...Document::resetScreening('infected'), 'status' => 'failed',
+                'sha256' => $digest, 'index_started_at' => null, 'screening_revocation_pending' => $pending,
+                'error' => 'This document was rejected by malware screening.']);
+
+            if ($indexing) {
+                app(WorkspaceNotifications::class)->document($record, 'document_index_failed');
+            }
+
+            return $record;
+        }, attempts: 3);
+        if ($infected === null) {
+            return;
+        }
+        if ($pending) {
+            try {
+                $this->revokeScreening($infected);
+            } catch (HttpClientException|RuntimeException) {
+                Log::warning('knowledge.screening_revocation_pending', ['document_id' => $source->id]);
+            }
+        }
+    }
+
+    private function screeningIdentity(Document $document): array
+    {
+        return ['owner_id' => Workspace::indexNamespace($document->user_id, $document->organization_id),
+            'document_id' => (string) $document->id, 'sha256' => $document->sha256,
+            'version' => (int) $document->version_number, 'generation' => $document->index_generation];
+    }
+
+    public function revokeScreening(Document $document): void
+    {
+        $response = $this->client()->timeout(10)->post('/screening/revoke', $this->screeningIdentity($document))->throw();
+        if ($response->status() !== 204) {
+            throw new RuntimeException('Missing index revocation acknowledgement.');
+        }
+        Document::whereKey($document->id)->where('organization_id', $document->organization_id)
+            ->where('user_id', $document->user_id)->where('screening_state', 'infected')
+            ->where('index_generation', $document->index_generation)->where('sha256', $document->sha256)
+            ->where('version_number', $document->version_number)->update(['screening_revocation_pending' => false]);
     }
 
     public function providerPolicy(string $owner, ?int $actor = null, array $documents = [], ?string $model = null): array
@@ -212,7 +403,7 @@ class AiService
     {
         $requested = array_map('strval', $ids);
         $payload = $this->client()->timeout(15)->post('/compare', [
-            'owner_id' => $owner, 'document_ids' => $requested,
+            'owner_id' => $owner, 'document_ids' => $requested, ...$this->screeningSelection($owner, $ids),
         ])->throw()->json();
         abort_unless(is_array($payload), 502);
         $validator = Validator::make($payload, [
@@ -263,7 +454,7 @@ class AiService
     public function preview(string $owner, int $document, array $options): array
     {
         $payload = $this->client()->timeout(10)->post('/preview', [
-            ...$options, 'owner_id' => $owner, 'document_id' => (string) $document,
+            ...$options, 'owner_id' => $owner, 'document_id' => (string) $document, ...$this->screeningSelection($owner, [$document]),
         ])->throw()->json();
         abort_unless(is_array($payload), 502);
 
@@ -286,7 +477,7 @@ class AiService
     {
         $payload = $this->client()->withHeaders($this->providerPolicy($owner))->timeout(45)
             ->post('/search/passages', [
-                ...$options, 'owner_id' => $owner, 'document_ids' => array_map('strval', $ids),
+                ...$options, 'owner_id' => $owner, 'document_ids' => array_map('strval', $ids), ...$this->screeningSelection($owner, $ids),
             ])->throw()->json();
         abort_unless(is_array($payload), 502);
         $validator = Validator::make($payload, [
@@ -309,6 +500,7 @@ class AiService
         $payload = $this->client()->withHeaders($policy)->timeout(165)->post('/chat', [
             'owner_id' => $owner,
             'document_ids' => array_map('strval', $documentIds),
+            ...$this->screeningSelection($owner, $documentIds),
             'question' => $question,
             'model' => $model,
             'history' => $history,
@@ -325,6 +517,7 @@ class AiService
             ->timeout(165)->post('/chat/stream', [
                 'owner_id' => $owner,
                 'document_ids' => array_map('strval', $documentIds),
+                ...$this->screeningSelection($owner, $documentIds),
                 'question' => $question,
                 'model' => $model,
                 'history' => $history,

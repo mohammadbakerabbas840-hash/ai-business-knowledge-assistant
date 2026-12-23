@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ def postgres(monkeypatch):
     monkeypatch.setenv("AI_MODE", "provider")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-storage-test-key")
     monkeypatch.setenv("AI_GENERATION_PROVIDER", "openai")
+    monkeypatch.setattr(main, "scan_document", lambda _content: int(__import__("time").time()))
     main.provider_settings.cache_clear()
     try:
         yield dsn
@@ -48,6 +50,15 @@ def test_postgres_persists_vector_generations_and_tombstones_across_app_lifecycl
         result = client.post("/search/passages", json=source)
         assert result.status_code == 200, result.text
         assert result.json()["passages"][0]["text"] == "Annual leave is 25 days."
+        digest = hashlib.sha256(files["file"][1]).hexdigest()
+        permitted = client.post("/search/passages", json={**source, "screening": {"11": f"{digest}:1:1"}})
+        assert permitted.json()["passages"] == result.json()["passages"]
+        mismatched = client.post("/search/passages", json={**source, "screening": {"11": f"{digest}:1:0"}})
+        assert mismatched.json()["passages"] == []
+        stale = {"11": f"{digest}:2:1"}
+        assert client.post("/search/passages", json={**source, "screening": stale}).json()["passages"] == []
+        assert client.post("/index/status", json={"owner_id": owner, "document_ids": ["11"],
+                                                 "screening": stale}).json()["documents"] == {}
         assert client.post("/documents", data={**create, "generation": 0}, files=files).status_code == 409
         assert client.delete(f"/documents/{owner}/11").status_code == 204
         assert client.post("/documents", data={**create, "generation": 2}, files=files).status_code == 409
@@ -76,6 +87,21 @@ def test_postgres_lease_excludes_a_second_worker_and_deletion_fences_the_first(p
             resume.set()
         assert first.result(timeout=10).status_code == 409
         assert client.post("/index/status", json={"owner_id": owner, "document_ids": ["12"]}).json() == {"documents": {}}
+
+        started.clear()
+        resume.clear()
+        data = {**data, "document_id": "13", "generation": 2}
+        identity = {**data, "version": 1, "generation": 1, "sha256": hashlib.sha256(files["file"][1]).hexdigest()}
+        first = worker.submit(client.post, "/documents", data=data, files=files)
+        try:
+            assert started.wait(timeout=8)
+            for _ in range(2):
+                assert client.post("/screening/revoke", json=identity).status_code == 204
+        finally:
+            resume.set()
+        assert first.result(timeout=10).status_code == 409
+        assert client.post("/documents", data={**data, "generation": 3}, files=files).status_code == 422
+        assert client.post("/index/status", json={"owner_id": owner, "document_ids": ["13"]}).json() == {"documents": {}}
 
 
 def test_postgres_concurrent_requests_reserve_against_one_daily_budget(postgres, monkeypatch):
@@ -111,7 +137,11 @@ def test_sqlite_index_can_import_once_without_mutating_source(postgres, monkeypa
         upload = client.post("/documents", data={"owner_id": owner, "document_id": "1"},
                              files={"file": ("policy.txt", b"Synthetic archived policy.")})
         assert upload.status_code == 200
+        main.revoke_screening(owner, "2", hashlib.sha256(b"Revoked original").hexdigest(), 1, 0)
     sqlite_file = Path(tmp_path) / "knowledge.sqlite"
+    with sqlite3.connect(sqlite_file) as legacy:
+        legacy.execute("""INSERT INTO indexed_documents (owner, document, digest, signature, chunks)
+                       VALUES (?, '3', ?, 'revoked:2:1', 1)""", (owner, hashlib.sha256(b"Archived detection").hexdigest()))
     original = sqlite_file.read_bytes()
     malformed = tmp_path / "invalid-vector.sqlite"
     malformed.write_bytes(original)
@@ -122,7 +152,9 @@ def test_sqlite_index_can_import_once_without_mutating_source(postgres, monkeypa
         with pytest.raises(IndexUnavailable):
             import_index(malformed, target)
         assert target.execute("SELECT count(*) AS total FROM index_generations").fetchone()["total"] == 0
-        assert import_index(sqlite_file, target)["chunks"] == 1
+        imported = import_index(sqlite_file, target)
+        assert imported["chunks"] == 1
+        assert imported["screening_revocations"] == 2
         assert target.execute("SELECT content, vector FROM chunks WHERE owner=?", (owner,)).fetchone() == {
             "content": "Synthetic archived policy.", "vector": None,
         }
@@ -131,3 +163,16 @@ def test_sqlite_index_can_import_once_without_mutating_source(postgres, monkeypa
     finally:
         target.close()
     assert sqlite_file.read_bytes() == original
+    monkeypatch.setenv("AI_INDEX_DSN", postgres)
+    monkeypatch.setenv("DOCUMENT_SCREENING_MODE", "required")
+    with TestClient(main.app, headers={"X-Service-Token": "storage-test-token"}) as client:
+        rejected = client.post("/documents", data={"owner_id": owner, "document_id": "2", "generation": 1},
+                               files={"file": ("revoked.txt", b"Revoked original")})
+        assert rejected.status_code == 422 and rejected.headers["X-Screening-Revoked"] == "true"
+        assert client.post("/documents", data={"owner_id": owner, "document_id": "3", "version": 2, "generation": 2},
+                           files={"file": ("archived.txt", b"Archived detection")}).status_code == 422
+        request = {"owner_id": owner, "document_id": "1"}
+        assert client.post("/preview", json=request).status_code == 404
+        assert client.post("/documents", data={**request, "generation": 1},
+                           files={"file": ("policy.txt", b"Synthetic archived policy.")}).status_code == 200
+        assert client.post("/preview", json=request).status_code == 200

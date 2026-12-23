@@ -1,4 +1,7 @@
 {
+    "This original is quarantined pending malware screening.": "الملف الأصلي معزول إلى حين إكمال فحص البرمجيات الضارة.",
+    "This document was rejected by malware screening.": "رُفض هذا المستند أثناء فحص البرمجيات الضارة.",
+    "Malware screening could not complete. Retry when the scanner is available.": "تعذّر إكمال فحص البرمجيات الضارة. أعد المحاولة عند توفر خدمة الفحص.",
     "The workspace reached its external AI budget.": "بلغت مساحة العمل حدّ ميزانيتها للمزوّدين الخارجيين.",
     "Choose a configured provider model.": "اختر نموذجًا من النماذج المُعدّة.",
     "A mentioned member cannot access this discussion.": "?? ?????? ??? ??????? ?????? ????? ?????? ??? ????????.",

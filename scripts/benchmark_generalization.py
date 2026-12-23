@@ -17,6 +17,7 @@ def evaluate(fixture, selector, paraphrase=True):
     rows = []
     with TemporaryDirectory(prefix="rag-generalization-") as index, patch.dict(os.environ, {
         "AI_MODE": "local", "AI_DATA_DIR": index, "AI_SERVICE_TOKEN": "generalization-local-only",
+        "APP_ENV": "testing", "DOCUMENT_SCREENING_MODE": "synthetic-local",
         "RAG_LOCAL_EVIDENCE": selector, "RAG_KEYWORD_MODE": "multilingual", "RAG_SCREEN_INSTRUCTIONS": "true",
         "RAG_PARAPHRASE_KEYWORDS": "true" if paraphrase else "false",
     }), TestClient(app, headers={"X-Service-Token": "generalization-local-only"}) as client:

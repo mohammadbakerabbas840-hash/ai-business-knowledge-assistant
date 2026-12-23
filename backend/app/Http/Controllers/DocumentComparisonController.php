@@ -21,7 +21,7 @@ class DocumentComparisonController extends Controller
         ]);
         $workspace = Workspace::from($request);
         $ids = $data['document_ids'];
-        $selected = $workspace->documents()->whereIn('id', $ids)->where('status', 'ready');
+        $selected = $workspace->documents()->whereIn('id', $ids)->where('status', 'ready')->screened();
         abort_unless($selected->count() === count($ids), 422, 'Select indexed documents you can access in this workspace.');
         try {
             $report = $ai->compare($workspace->indexOwner(), $ids);
