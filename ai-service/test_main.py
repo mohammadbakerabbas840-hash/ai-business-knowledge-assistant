@@ -24,7 +24,7 @@ from retrieval import rank, context, corrective_context
 
 
 @pytest.fixture
-def client(monkeypatch, tmp_path):
+def client(monkeypatch, tmp_path, parser_fixture):
     monkeypatch.setenv("AI_MODE", "provider")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai-credential")
     monkeypatch.setenv("AI_SERVICE_TOKEN", "test-secret")

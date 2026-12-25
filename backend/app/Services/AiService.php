@@ -310,16 +310,18 @@ class AiService
             'version' => (int) $document->version_number, 'generation' => $document->index_generation];
     }
 
-    public function revokeScreening(Document $document): void
+    public function revokeScreening(Document $document): bool
     {
         $response = $this->client()->timeout(10)->post('/screening/revoke', $this->screeningIdentity($document))->throw();
         if ($response->status() !== 204) {
             throw new RuntimeException('Missing index revocation acknowledgement.');
         }
-        Document::whereKey($document->id)->where('organization_id', $document->organization_id)
+
+        return Document::whereKey($document->id)->where('organization_id', $document->organization_id)
             ->where('user_id', $document->user_id)->where('screening_state', 'infected')
             ->where('index_generation', $document->index_generation)->where('sha256', $document->sha256)
-            ->where('version_number', $document->version_number)->update(['screening_revocation_pending' => false]);
+            ->where('version_number', $document->version_number)
+            ->where('screening_revocation_pending', true)->update(['screening_revocation_pending' => false]) === 1;
     }
 
     public function providerPolicy(string $owner, ?int $actor = null, array $documents = [], ?string $model = null): array

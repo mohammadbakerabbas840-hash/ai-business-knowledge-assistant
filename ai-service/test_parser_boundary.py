@@ -1,7 +1,6 @@
-from io import BytesIO
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
-import re
 import hashlib
 import json
 import shutil
@@ -14,8 +13,6 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 import main
 import parser_api
@@ -146,7 +143,7 @@ def test_wire_contract_rejects_replaced_or_misconfigured_ai_before_parsing(monke
     assert response.status_code == 409
 
 
-def test_spreadsheet_detection_fences_exact_index_and_outage_does_not_revoke(monkeypatch, tmp_path):
+def test_spreadsheet_detection_fences_exact_index_and_outage_does_not_revoke(monkeypatch, tmp_path, parser_fixture):
     monkeypatch.setenv("AI_SERVICE_TOKEN", "synthetic")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DOCUMENT_SCREENING_MODE", "required")
@@ -158,7 +155,10 @@ def test_spreadsheet_detection_fences_exact_index_and_outage_does_not_revoke(mon
     files = {"file": ("fixture.csv", content)}
     identity = {**selector, "sha256": digest, "version": 1, "generation": 0}
     with TestClient(main.app, headers={"X-Service-Token": "synthetic"}) as client:
-        assert client.post("/documents", data=selector, files=files).status_code == 200
+        indexed = client.post("/documents", data=selector, files=files)
+        assert indexed.status_code == 200
+        receipt = json.loads(indexed.headers["X-Document-Screening"])
+        issued = int(datetime.fromisoformat(receipt["scanned_at"]).timestamp())
         for screening, status in (({}, 404), (None, 200), ({"9": digest + ":1:9"}, 404)):
             assert client.post("/preview", json={**selector, "screening": screening}).status_code == status
 
@@ -170,7 +170,10 @@ def test_spreadsheet_detection_fences_exact_index_and_outage_does_not_revoke(mon
         assert client.post("/spreadsheet-analysis", data=data, files=files).status_code == 503
         assert client.post("/preview", json=selector).status_code == 200
         with monkeypatch.context() as future:
-            future.setattr(time, "time", lambda: started + 604800)
+            # The age starts at receipt issue, after scanning and the socket check.
+            future.setattr(time, "time", lambda: issued + 604799)
+            assert client.post("/preview", json=selector).status_code == 200
+            future.setattr(time, "time", lambda: issued + 604800)
             assert client.post("/preview", json=selector).status_code == 404
 
         def infected(_):
@@ -195,7 +198,7 @@ def test_spreadsheet_detection_fences_exact_index_and_outage_does_not_revoke(mon
         assert client.post("/documents", data=selector, files=files).status_code == 422
 
 
-def test_clean_receipt_binds_bytes_version_and_generation_and_legacy_index_is_excluded(monkeypatch, tmp_path):
+def test_clean_receipt_binds_bytes_version_and_generation_and_legacy_index_is_excluded(monkeypatch, tmp_path, parser_fixture):
     monkeypatch.setenv("AI_SERVICE_TOKEN", "synthetic")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     data = {"owner_id": "1", "document_id": "9", "version": 2}
@@ -315,28 +318,32 @@ def test_readiness_requires_configured_dependencies_without_exposing_them(monkey
 
 def test_parser_api_accepts_only_bounded_supported_uploads():
     with TestClient(parser_api.app) as client:
-        response = client.post("/parse", params={"extension": ".txt"}, content=b"Parking allowance is 70 euros.")
+        response = client.post("/v3/contained/parse", params={"extension": ".txt"}, content=b"Parking allowance is 70 euros.")
         assert response.json() == {"chunks": [["document", "Parking allowance is 70 euros."]]}
-        assert client.post("/parse", params={"extension": ".exe"}, content=b"synthetic").status_code == 422
-        assert client.post("/parse", params={"extension": ".txt"}, content=b"x" * (10 * 1024 * 1024 + 1)).status_code == 413
+        assert client.post("/v3/contained/parse", params={"extension": ".exe"}, content=b"synthetic").status_code == 422
+        assert client.post("/v3/contained/parse", params={"extension": ".txt"}, content=b"x" * (10 * 1024 * 1024 + 1)).status_code == 413
 
 
 def test_spreadsheet_options_are_validated_and_sent_to_child_via_stdin(monkeypatch, tmp_path):
+    from spreadsheet_analytics import analyze
+    expected = {"analytics": analyze(".csv", b"Revenue\n9\n", {"question": "Total Revenue"})}
+    expected = json.loads(json.dumps(expected))  # Normalize cell tuples to the wire representation.
+    assert expected["analytics"]["analysis"]["results"] == [{"label": "All rows", "value": "9", "rows": [2]}]
     worker = tmp_path / "sheet_worker.py"
     worker.write_text(
         "import json, sys\n"
         "assert sys.argv[1:] == ['.csv', '--analytics']\n"
         "assert json.loads(sys.stdin.buffer.readline()) == {'question': 'Total Revenue'}\n"
         "assert sys.stdin.buffer.read() == b'Revenue\\n9\\n'\n"
-        "print(json.dumps({'analytics': {'value': 9}}))\n",
+        f"print(json.dumps({expected!r}))\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(parser_process, "WORKER", worker)
     with TestClient(parser_api.app) as client:
-        url = "/parse?extension=.csv"
+        url = "/v3/contained/parse?extension=.csv"
         response = client.post(url, headers={"X-Spreadsheet-Options": '{"question":"Total Revenue"}'},
                                content=b"Revenue\n9\n")
-        assert response.json() == {"analytics": {"value": 9}}
+        assert response.json() == expected
         for invalid in ("null", "[]", '{"question":0}', '{"extra":"field"}'):
             invalid_response = client.post(url, headers={"X-Spreadsheet-Options": invalid}, content=b"Revenue\n9\n")
             assert invalid_response.status_code == 422
@@ -350,20 +357,24 @@ def test_configured_private_parser_failure_does_not_fall_back(monkeypatch, tmp_p
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Deployment uses a Linux Unix-domain socket")
-def test_private_parser_socket_round_trip(monkeypatch, tmp_path):
+def test_private_parser_socket_round_trip(monkeypatch, tmp_path, parser_command, local_socket_identity):
+    tmp_path.chmod(0o750)
     sock = tmp_path / "parser.sock"
     monkeypatch.setenv("PARSER_SOCKET", str(sock))
     process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "parser_api:app", "--uds", str(sock), "--no-access-log"],
+        [*parser_command, str(sock)],
         cwd=Path(parser_api.__file__).parent,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
         deadline = time.monotonic() + 8
-        while not sock.exists() and process.poll() is None and time.monotonic() < deadline:
+        from parser_gateway import parser_ready
+        while not parser_ready() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(.05)
         assert sock.exists()
+        assert parser_ready()
+        assert sock.stat().st_mode & 0o777 == 0o660
         assert parse_upload("sample.txt", b"Private parser fixture.") == [("document", "Private parser fixture.")]
     finally:
         process.terminate()
@@ -374,60 +385,19 @@ def test_private_parser_socket_round_trip(monkeypatch, tmp_path):
                     reason="Poppler and Tesseract are required for the real OCR check")
 @pytest.mark.parametrize("language", ["eng", "ara"])
 def test_real_ocr_recovers_text_from_an_image_only_pdf(monkeypatch, tmp_path, language):
-    def put_stream(writer, page, content):
-        stream = DecodedStreamObject()
-        stream.set_data(content)
-        page[NameObject("/Contents")] = writer._add_object(stream)
+    from ocr_fixture import scanned_page
 
-    # Rasterize a synthetic page and embed only the resulting pixels in the upload.
-    document = tmp_path / "original.pdf"
-    from reportlab.pdfgen.canvas import Canvas
-
-    canvas = Canvas(str(document), pagesize=(600, 400))
-    expected = "Parking allowance 70 euros"
-    if language == "ara":
-        from arabic_reshaper import reshape
-        from bidi.algorithm import get_display
-        from spreadsheet_pdf import report_font
-
-        expected = "موقف السيارات"
-        canvas.setFont(report_font(), 36)
-        canvas.drawRightString(560, 245, get_display(reshape("رسوم موقف السيارات سبعون يورو"), base_dir="R"))
-    else:
-        canvas.setFont("Helvetica", 26)
-        canvas.drawString(40, 245, expected)
-    canvas.save()
-    image = tmp_path / "page"
+    data, expected = scanned_page(tmp_path, language)
     renderer = shutil.which("pdftoppm")
-    subprocess.run([renderer, "-gray", "-r", "120", "-singlefile", str(document), str(image)], check=True, timeout=10)
-    pgm = image.with_suffix(".pgm").read_bytes()
-    header = re.match(rb"P5\n(\d+) (\d+)\n255\n", pgm)
-    assert header is not None
-    width, height = map(int, header.groups())
-    pixels = DecodedStreamObject()
-    pixels.set_data(pgm[header.end():])
-    pixels.update({
-        NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
-        NameObject("/ColorSpace"): NameObject("/DeviceGray"), NameObject("/BitsPerComponent"): NumberObject(8),
-        NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
-    })
-    raster = PdfWriter()
-    page = raster.add_blank_page(width=600, height=400)
-    page[NameObject("/Resources")] = DictionaryObject({
-        NameObject("/XObject"): DictionaryObject({NameObject("/Scan"): raster._add_object(pixels)}),
-    })
-    put_stream(raster, page, b"q 600 0 0 400 0 0 cm /Scan Do Q")
-    upload = BytesIO()
-    raster.write(upload)
     monkeypatch.setenv("OCR_PDFTOPPM", str(Path(renderer).resolve()))
     monkeypatch.setenv("OCR_TESSERACT", str(Path(shutil.which("tesseract")).resolve()))
     monkeypatch.setenv("OCR_LANGUAGES", language)
-    result = parser_process.parse_document("scan.pdf", upload.getvalue())
+    result = parser_process.parse_document("scan.pdf", data)
     assert result[0][0] == "page 1 (OCR)"
     assert expected in result[0][1]
 
 
-def test_ingest_detection_survives_lost_response_and_missing_index(monkeypatch, tmp_path):
+def test_ingest_detection_survives_lost_response_and_missing_index(monkeypatch, tmp_path, parser_fixture):
     monkeypatch.setenv("AI_SERVICE_TOKEN", "synthetic")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DOCUMENT_SCREENING_MODE", "required")

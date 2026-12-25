@@ -15,7 +15,7 @@ from index_database import IndexUnavailable, PostgresIndex
 
 
 @pytest.fixture
-def postgres(monkeypatch):
+def postgres(monkeypatch, parser_fixture):
     dsn = os.getenv("TEST_PGVECTOR_DSN")
     if not dsn:
         pytest.skip("Requires a disposable pgvector database")

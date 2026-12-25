@@ -23,3 +23,20 @@ def test_local_contract_and_missing_provider_credential(tmp_path):
     assert check({**ai, "AI_MODE": "provider"}, laravel, frontend, secrets=tmp_path / "absent") == [
         "FastAPI provider configuration is invalid. Check the AI mode, credentials, endpoint and model allowlist."
     ]
+
+
+def test_hosted_parser_configuration_is_explicit_and_private(tmp_path):
+    ai = {"AI_SERVICE_TOKEN": "fixture", "AI_MODE": "local"}
+    backend = {"AI_SERVICE_TOKEN": "fixture", "AI_SERVICE_URL": "https://ai.example.test", "APP_DEBUG": "false"}
+    frontend = {"LARAVEL_URL": "https://backend.example.test"}
+
+    def errors(**options):
+        return check({**ai, **options}, backend, frontend, secrets=tmp_path / "missing", hosted=True)
+
+    assert any("PARSER_SOCKET" in error for error in errors())
+    assert any("PARSER_SOCKET" in error for error in errors(PARSER_SOCKET="relative.sock"))
+    valid = {"PARSER_SOCKET": "/run/knowledge-parser/parser.sock"}
+    assert errors(**valid) == []
+    assert any("screening" in error for error in errors(**valid, DOCUMENT_SCREENING_MODE="synthetic-local"))
+    backend["DOCUMENT_SCREENING_MODE"] = "synthetic-local"
+    assert any("screening" in error for error in errors(**valid))

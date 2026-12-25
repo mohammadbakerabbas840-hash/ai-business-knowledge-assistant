@@ -2,7 +2,7 @@
 import argparse
 from hmac import compare_digest
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 from urllib.parse import urlsplit
 
@@ -38,6 +38,11 @@ def check(ai, laravel, frontend, *, secrets, hosted=False, indexed_with=None):
     for name, config in (("AI_SERVICE_URL", laravel), ("LARAVEL_URL", frontend)):
         if not valid_origin(config.get(name, "")):
             errors.append(f"{name} must identify an explicit HTTP or HTTPS origin.")
+    if hosted:
+        if not PurePosixPath(ai.get("PARSER_SOCKET") or "").is_absolute():
+            errors.append("Hosted FastAPI requires an absolute private PARSER_SOCKET path.")
+        if any(config.get("DOCUMENT_SCREENING_MODE", "required") != "required" for config in (ai, laravel)):
+            errors.append("Hosted FastAPI and Laravel require strict document screening.")
     disk = laravel.get("DOCUMENT_STORAGE_DISK", "local")
     if disk not in {"local", "s3"}:
         errors.append("DOCUMENT_STORAGE_DISK must be local or s3.")

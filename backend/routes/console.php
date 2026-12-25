@@ -1,6 +1,7 @@
 <?php
 
 use App\Jobs\IndexDocument;
+use App\Jobs\ReconcileScreeningRevocations;
 use App\Models\Conversation;
 use App\Models\Document;
 use App\Models\Organization;
@@ -80,23 +81,32 @@ Artisan::command('documents:recover-indexing {--apply : Mark expired processing 
 
 Schedule::command('documents:recover-indexing --apply')->everyFiveMinutes()->withoutOverlapping(10);
 
-Artisan::command('documents:recover-screening-revocations', function (AiService $ai): int {
-    $failed = 0;
-    $pending = Document::where('screening_state', 'infected')->where('screening_revocation_pending', true)
-        ->orderBy('id')->limit(50)->get();
-    foreach ($pending as $document) {
-        try {
-            $ai->revokeScreening($document);
-        } catch (Throwable) {
-            $failed++;
+Artisan::command('documents:recover-screening-revocations {--queue : Dispatch to an authorized database worker}', function (): int {
+    if ($this->option('queue')) {
+        if (config('queue.default') !== 'database' || config('cache.default') !== 'database') {
+            $this->error('Scheduled reconciliation requires the shared database queue and cache.');
+
+            return 1;
         }
+        if (Document::where('screening_state', 'infected')->where('screening_revocation_pending', true)->exists()) {
+            ReconcileScreeningRevocations::dispatch();
+        }
+
+        return 0;
     }
-    $this->info(($pending->count() - $failed).' revocations reconciled, '.$failed.' still pending.');
+    $result = (new ReconcileScreeningRevocations)->reconcile(app(AiService::class));
+    if ($result === false) {
+        $this->error('Reconciliation already running.');
+
+        return 1;
+    }
+    [$confirmed, $failed] = $result;
+    $this->info($confirmed.' revocations reconciled, '.$failed.' still pending.');
 
     return $failed === 0 ? 0 : 1;
 })->purpose('Reconcile pending index revocations without re-screening or indexing');
 
-Schedule::command('documents:recover-screening-revocations')->everyFiveMinutes()->withoutOverlapping(10);
+Schedule::command('documents:recover-screening-revocations --queue')->everyFiveMinutes()->withoutOverlapping(10);
 
 Artisan::command('documents:audit-index {--after=0 : Start after this document ID}', function (AiService $ai): int {
     $cursor = filter_var($this->option('after'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);

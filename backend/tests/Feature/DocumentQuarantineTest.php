@@ -3,12 +3,14 @@
 namespace Tests\Feature;
 
 use App\Jobs\IndexDocument;
+use App\Jobs\ReconcileScreeningRevocations;
 use App\Models\Conversation;
 use App\Models\Document;
 use App\Models\User;
 use App\Services\AiService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -392,5 +394,128 @@ class DocumentQuarantineTest extends TestCase
 
         $this->getJson('/api/conversations/'.$legacy->id)->assertNotFound();
         $this->getJson('/api/conversations/'.$tracked->id)->assertOk();
+    }
+
+    public function test_scheduler_without_service_credentials_queues_only_one_reconciliation_batch(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $document = $this->upload();
+        $document->update(['screening_state' => 'infected', 'screening_revocation_pending' => true, 'status' => 'failed']);
+        config(['ai.token' => '', 'queue.default' => 'database', 'cache.default' => 'database']);
+        Queue::fake();
+        Http::fake();
+        $this->artisan('documents:recover-screening-revocations --queue')->assertSuccessful();
+        $this->artisan('documents:recover-screening-revocations --queue')->assertSuccessful();
+        Http::assertNothingSent();
+        Queue::assertPushed(ReconcileScreeningRevocations::class, 1);
+        $this->assertTrue((bool) $document->fresh()->screening_revocation_pending);
+    }
+
+    public function test_worker_recovers_after_interruption_and_missing_ack_without_restoring_access(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $document = $this->upload();
+        $document->update(['screening_state' => 'infected', 'screening_revocation_pending' => true, 'status' => 'failed']);
+        config(['ai.token' => 'synthetic-worker']);
+        Http::fake(['*/screening/revoke' => Http::sequence()->push([], 503)->push([], 200)->push([], 204)]);
+        $lock = Cache::lock(ReconcileScreeningRevocations::LOCK, 150);
+        $this->assertTrue($lock->get());
+        $job = new ReconcileScreeningRevocations;
+        $job->handle(app(AiService::class));
+        Http::assertNothingSent();
+        $this->travel(151)->seconds();
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            $job->handle(app(AiService::class));
+            Http::assertSentCount($attempt);
+            $this->assertDatabaseHas('documents', ['id' => $document->id, 'screening_state' => 'infected',
+                'status' => 'failed', 'screening_revocation_pending' => $attempt < 3]);
+            $this->getJson('/api/documents/'.$document->id.'/download')->assertConflict();
+        }
+        $job->handle(app(AiService::class));
+        Http::assertSentCount(3);
+        Http::assertSent(fn ($request) => $request->hasHeader('X-Service-Token', 'synthetic-worker')
+            && $request['document_id'] === (string) $document->id && $request['sha256'] === $document->sha256
+            && $request['version'] === 1 && $request['generation'] === 0);
+    }
+
+    public function test_revocation_acknowledgement_cannot_clear_another_generation(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $document = $this->upload();
+        $document->update(['screening_state' => 'infected', 'screening_revocation_pending' => true, 'status' => 'failed']);
+        Http::fake(['*/screening/revoke' => function () use ($document) {
+            $document->fresh()->update(['index_generation' => 1]);
+
+            return Http::response([], 204);
+        }]);
+        (new ReconcileScreeningRevocations)->handle(app(AiService::class));
+        Http::assertSentCount(1);
+        $this->assertDatabaseHas('documents', ['id' => $document->id, 'index_generation' => 1,
+            'screening_state' => 'infected', 'screening_revocation_pending' => true]);
+    }
+
+    public function test_abandoned_database_job_is_reclaimed_and_authenticated_by_the_worker(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $document = $this->upload();
+        $document->update(['screening_state' => 'infected', 'screening_revocation_pending' => true, 'status' => 'failed']);
+        config(['ai.token' => '', 'queue.default' => 'database', 'cache.default' => 'database']);
+        Queue::swap(Queue::getFacadeRoot()->queue);
+        Http::fake(['*/screening/revoke' => Http::response([], 204)]);
+        $this->artisan('documents:recover-screening-revocations --queue')->assertSuccessful();
+        $queue = app('queue')->connection('database');
+        $first = $queue->pop();
+        $this->assertNotNull($first);
+        $this->assertSame(1, $first->attempts());
+        $this->assertNull($queue->pop());
+        $this->assertTrue(Cache::lock(ReconcileScreeningRevocations::LOCK, 150)->get());
+        Http::assertNothingSent();
+
+        // Worker disappears without deleting the reserved row or releasing its lease.
+        $this->travel(max(150, config('queue.connections.database.retry_after')) + 1)->seconds();
+        config(['ai.token' => 'synthetic-worker']);
+        $retry = $queue->pop();
+        $this->assertNotNull($retry);
+        $this->assertSame(2, $retry->attempts());
+        $retry->fire();
+        $this->assertSame(0, $queue->size());
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->hasHeader('X-Service-Token', 'synthetic-worker'));
+        $this->assertDatabaseHas('documents', ['id' => $document->id, 'screening_state' => 'infected',
+            'screening_revocation_pending' => false]);
+    }
+
+    public function test_bounded_sweeps_rotate_past_unavailable_documents(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $document = $this->upload();
+        $document->update(['screening_state' => 'infected', 'screening_revocation_pending' => true, 'status' => 'failed']);
+        for ($i = 1; $i <= 10; $i++) {
+            $copy = $document->replicate();
+            $copy->sha256 = hash('sha256', 'synthetic-'.$i);
+            $copy->save();
+        }
+        Http::fake(['*/screening/revoke' => Http::response([], 503)]);
+        $job = new ReconcileScreeningRevocations;
+        $this->assertSame([0, 10], $job->reconcile(app(AiService::class)));
+        $this->assertSame([0, 1], $job->reconcile(app(AiService::class)));
+        Http::assertSentCount(11);
+        Http::assertSent(fn ($request) => $request['document_id'] === (string) $copy->id);
+        $this->assertSame(11, Document::where('screening_revocation_pending', true)->count());
+    }
+
+    public function test_small_pending_set_is_not_split_by_a_previous_cursor(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $older = $this->upload();
+        $older->update(['screening_state' => 'infected', 'screening_revocation_pending' => true, 'status' => 'failed']);
+        Http::fake(['*/screening/revoke' => Http::sequence()->push([], 503)->push([], 204)->push([], 204)]);
+        $job = new ReconcileScreeningRevocations;
+        $this->assertSame([0, 1], $job->reconcile(app(AiService::class)));
+        $newer = $older->replicate();
+        $newer->sha256 = hash('sha256', 'another synthetic detection');
+        $newer->save();
+        $this->assertSame([2, 0], $job->reconcile(app(AiService::class)));
+        $this->assertFalse(Document::where('screening_revocation_pending', true)->exists());
     }
 }

@@ -79,7 +79,7 @@ def test_posix_rejects_a_group_readable_secrets_file(tmp_path):
         load_provider_settings({}, {}, private)
 
 
-def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_path, monkeypatch):
+def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_path, monkeypatch, parser_fixture):
     write_toml(tmp_path / "secrets.toml",
                f'[openai]\napi_key = "{OPENAI_FIXTURE}"\n[gemini]\napi_key = "{GEMINI_FIXTURE}"')
     monkeypatch.setenv("AI_MODE", "provider")
@@ -87,7 +87,6 @@ def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_pat
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("AI_SERVICE_TOKEN", "fixture-service-token")
     monkeypatch.setattr(main, "scan_document", lambda _content: int(__import__("time").time()))
-    monkeypatch.setenv("PARSER_SOCKET", "")
     calls = []
     evidence = "Annual leave is 20 days."
     finish = json.dumps({"claims": [{"text": evidence, "evidence": [{"source_id": 1, "quote": evidence}]}]})

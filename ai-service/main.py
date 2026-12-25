@@ -24,7 +24,9 @@ from typing import Annotated, Literal
 from documents import DocumentError
 from index_database import IndexPool, IndexUnavailable, PostgresIndex, configured_postgres, index_write, preserve_inline_revocations, request_index_pool, vector_value
 from parser_process import ParserUnavailable
+from parser_invocation import checkpoint, current as parser_invocation, run_connected
 from parser_gateway import parse_upload, parser_ready
+from readiness_probe import RELEASE_PROTOCOL
 from malware import MalwareDetected, SCREENING_POLICY, ScannerUnavailable, scan_document, scanner_ready, screening_required, screening_contract
 from retrieval import context, corrective_context, keyword_match, keyword_terms, multilingual_enabled, normalized_text, price_subject, rank, setting, supports_price, vector_norm
 from retrieval import requested_leave_extension, requested_policy_subjects, supports_leave_extension, supports_policy_extension
@@ -63,7 +65,6 @@ app = FastAPI(title="Business Assistant AI", version="0.1.0", lifespan=lifespan)
 logger = logging.getLogger("uvicorn.error")
 request_id = ContextVar("request_id", default="")
 INDEX_LEASE_SECONDS = 330
-RELEASE_PROTOCOL = "2"
 personal_provider_consent = ContextVar("personal_provider_consent", default=False)
 provider_budget_header = ContextVar("provider_budget_header", default=None)
 allowed_models_header = ContextVar("allowed_models_header", default=None)
@@ -516,13 +517,18 @@ def revoke_document_screening(receipt: ScreeningRevocation):
 
 
 @app.post("/spreadsheet-analysis", dependencies=[Depends(authorize)])
-def spreadsheet_analysis(file: UploadFile = File(...),
+async def spreadsheet_analysis(request: Request, file: UploadFile = File(...),
                          sheet: Annotated[str | None, Form(max_length=100)] = None,
                          question: Annotated[str | None, Form(max_length=160)] = None,
                          export: Annotated[Literal["xlsx", "pdf"] | None, Form()] = None,
                          workspace: Annotated[str | None, Form(max_length=100)] = None,
                          locale: Annotated[Literal["ar", "en"], Form()] = "en",
                          screening_identity: Annotated[str | None, Form(max_length=512)] = None):
+    return await run_connected(request, analyze_spreadsheet, file, sheet, question, export,
+                               workspace, locale, screening_identity)
+
+
+def analyze_spreadsheet(file, sheet, question, export, workspace, locale, screening_identity):
     if Path(file.filename or "").suffix.lower() not in {".csv", ".xlsx"}:
         raise HTTPException(422, "Choose a CSV or XLSX document")
     data = file.file.read(10 * 1024 * 1024 + 1)
@@ -549,7 +555,13 @@ def spreadsheet_analysis(file: UploadFile = File(...),
         if export == "pdf":
             options["workspace"] = workspace
             options["locale"] = locale
-        return parse_upload(file.filename, data, options)
+        checkpoint()
+        result = parse_upload(file.filename, data, options)
+        checkpoint()
+        if identity is not None:
+            with closing(database()) as db:
+                require_unrevoked(db, (identity.owner_id, identity.document_id), identity.sha256, identity.version)
+        return result
     except MalwareDetected as error:
         raise malware_rejection(identity) from error
     except DocumentError as error:
@@ -559,11 +571,20 @@ def spreadsheet_analysis(file: UploadFile = File(...),
 
 
 @app.post("/documents", dependencies=[Depends(authorize)])
-def ingest(response: Response, owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(...), file: UploadFile = File(...),
+async def ingest(request: Request, response: Response, owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(...), file: UploadFile = File(...),
            x_allow_provider: bool = Header(default=False),
            x_qualification_reindex: bool = Header(default=False),
            generation: Annotated[int, Form(ge=0, le=9_223_372_036_854_775_807)] = 0,
            version: Annotated[int, Form(ge=1, le=2_147_483_647)] = 1):
+    # The HTTP caller here is the indexing worker, independent of the upload UI.
+    try:
+        return await run_connected(request, ingest_document, response, owner_id, document_id, file,
+                                   x_allow_provider, x_qualification_reindex, generation, version)
+    except ParserUnavailable as exc:
+        raise HTTPException(503, "Document processing interrupted") from exc
+
+
+def ingest_document(response, owner_id, document_id, file, x_allow_provider, x_qualification_reindex, generation, version):
     scope = require_provider_permission(owner_id, x_allow_provider)
     if scope is not None and (not x_qualification_reindex or document_id != scope["document"] or generation == 0):
         raise HTTPException(403, "Provider qualification document denied")
@@ -584,6 +605,11 @@ def ingest(response: Response, owner_id: OwnerNamespace = Form(...), document_id
         raise malware_rejection(identity) from exc
     except ScannerUnavailable as exc:
         raise HTTPException(503, str(exc), headers={"X-Index-Error": "scanner_unavailable"}) from exc
+    checkpoint()
+    # Even a cache hit must not attest a fresh generation without a compatible parser.
+    if not parser_ready():
+        raise HTTPException(503, "Private document parser is unavailable.",
+                            headers={"X-Index-Error": "parser_unavailable"})
     scanned = datetime.now(timezone.utc).replace(microsecond=0)
     if scope is not None:
         reserve_counter(scope["reindex_key"], "qualification", 1, 1, "provider_budget_exceeded")
@@ -620,6 +646,7 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
             existing = db.execute("""SELECT chunks, signature FROM indexed_documents
                                    WHERE owner=? AND document=? AND digest=? AND document_version=?""",
                                   (*scope, digest, version)).fetchone()
+            checkpoint()
             if existing:
                 signature_matches = existing["signature"] == signature
                 if not signature_matches:
@@ -660,9 +687,26 @@ def index_document(owner_id: str, document_id: str, generation: int, filename: s
 def build_index(scope: tuple[str, str], generation: int, token: str, filename: str, data: bytes,
                 digest: str, signature: str, started: float, version: int) -> dict[str, int]:
     owner_id, document_id = scope
+    def verify_owner():
+        checkpoint()
+        with closing(database(readonly=True, acquisition_timeout=1)) as db:
+            epoch = "floor(extract(epoch from clock_timestamp()))::bigint" if isinstance(db, PostgresIndex) else "unixepoch()"
+            active = db.execute(f"""SELECT 1 FROM index_leases l JOIN index_generations g
+                ON l.owner=g.owner AND l.document=g.document AND l.generation=g.generation
+                WHERE l.owner=? AND l.document=? AND l.generation=? AND l.token=? AND l.expires_at > {epoch}""",
+                (*scope, generation, token)).fetchone()
+            if not active:
+                raise HTTPException(409, "Indexing ownership expired or changed")
+            require_unrevoked(db, scope, digest, version)
+
+    job = parser_invocation.get()
+    if job:
+        job.check_owner = verify_owner
     parse_started = time.monotonic()
     try:
+        checkpoint()
         chunks = parse_upload(filename, data)
+        checkpoint()
     except DocumentError as exc:
         raise HTTPException(422, str(exc)) from exc
     except ParserUnavailable as exc:
@@ -679,8 +723,7 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
             if time.monotonic() >= deadline:
                 raise HTTPException(504, "Indexing timed out; try a smaller document",
                                     headers={"X-Index-Error": "embedding_failed"})
-            with closing(database()) as db:
-                require_unrevoked(db, scope, digest, version)
+            verify_owner()
             try:
                 batch = embed([text for _, text in chunks[start:start + 32]])
             except HTTPException as error:
@@ -696,6 +739,7 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
     try:
         with db:
             index_write(db, *scope)
+            checkpoint()
             claim_index_generation(db, owner_id, document_id, generation)
             epoch = "floor(extract(epoch from clock_timestamp()))::bigint" if isinstance(db, PostgresIndex) else "unixepoch()"
             current = db.execute(f"""SELECT 1 FROM index_leases WHERE owner=? AND document=? AND generation=?
@@ -711,6 +755,7 @@ def build_index(scope: tuple[str, str], generation: int, token: str, filename: s
                         ON CONFLICT(owner, document) DO UPDATE SET digest=excluded.digest,
                         signature=excluded.signature, chunks=excluded.chunks, document_version=excluded.document_version""",
                        (owner_id, document_id, digest, signature, len(chunks), version))
+            checkpoint()  # Roll back on cancellation observed before the publication boundary.
     finally:
         db.close()
     return {"chunks": len(chunks)}
