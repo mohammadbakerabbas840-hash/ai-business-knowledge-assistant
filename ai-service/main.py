@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+from threading import BoundedSemaphore
 from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager, closing, suppress
 from contextvars import ContextVar
@@ -15,11 +16,14 @@ from pathlib import Path
 import anyio
 import httpx
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from typing import Annotated, Literal
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 
 from documents import DocumentError
 from index_database import IndexPool, IndexUnavailable, PostgresIndex, configured_postgres, index_write, preserve_inline_revocations, request_index_pool, vector_value
@@ -516,7 +520,79 @@ def revoke_document_screening(receipt: ScreeningRevocation):
     revoke_screening(receipt.owner_id, receipt.document_id, receipt.sha256, receipt.version, receipt.generation)
 
 
-@app.post("/spreadsheet-analysis", dependencies=[Depends(authorize)])
+# Limit both private upload routes before FastAPI's automatic multipart parsing.
+# Ten MiB of file data plus bounded space for the form and its envelopes.
+UPLOAD_BYTES = 10 * 1024 * 1024 + 64 * 1024
+UPLOAD_SECONDS = 12
+UPLOAD_SLOTS = BoundedSemaphore(2)
+
+
+class CompleteMultipartParser(MultiPartParser):
+    finished = False
+
+    def on_end(self) -> None:
+        self.finished = True
+
+
+class BoundedUpload(Request):
+    async def prepare_form(self) -> None:
+        parser = CompleteMultipartParser(self.headers, self.stream(), max_files=1, max_fields=6, max_part_size=4096)
+        self.parser = parser
+        # Fill Starlette's form cache once. FastAPI owns and closes the accepted form.
+        self._form = await parser.parse()
+
+    async def stream(self):
+        remaining = UPLOAD_BYTES
+        async for block in super().stream():
+            remaining -= len(block)
+            if remaining < 0:
+                raise HTTPException(413, "Upload exceeds request limit")
+            yield block
+        # python-multipart finalize() accepts truncated input. Raise inside Starlette's
+        # parse loop so it also closes spools for parts that never reached on_part_end.
+        if not self.parser.finished:
+            raise MultiPartException("Incomplete multipart data.")
+
+
+class ScreenedUploadRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request: Request):
+            headers = request.headers
+            authorize(request, headers.get("x-service-token", ""), headers.get("x-knowledge-protocol"),
+                      headers.get("x-quarantine-contract"), headers.get("x-expected-revision"))
+            length = headers.get("content-length")
+            if length is not None:
+                if not re.fullmatch("[0-9]{1,16}", length):
+                    raise HTTPException(400, "Invalid upload length")
+                if int(length) > UPLOAD_BYTES:
+                    raise HTTPException(413, "Upload exceeds request limit")
+            if headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+                raise HTTPException(422, "A multipart file is required")
+            if not UPLOAD_SLOTS.acquire(blocking=False):
+                raise HTTPException(503, "Document processing is busy. Retry shortly.",
+                                    headers={"X-Index-Error": "scanner_unavailable"})
+            try:
+                upload = BoundedUpload(request.scope, request.receive)
+                try:
+                    async with asyncio.timeout(UPLOAD_SECONDS):
+                        await upload.prepare_form()
+                except (MultiPartException, ValueError, ClientDisconnect) as exc:
+                    raise HTTPException(400, "Invalid multipart data.") from exc
+                except TimeoutError as exc:
+                    raise HTTPException(408, "Upload deadline exceeded") from exc
+                return await handler(upload)
+            finally:
+                UPLOAD_SLOTS.release()
+
+        return guarded
+
+
+uploads = APIRouter(route_class=ScreenedUploadRoute)
+
+
+@uploads.post("/spreadsheet-analysis", dependencies=[Depends(authorize)])
 async def spreadsheet_analysis(request: Request, file: UploadFile = File(...),
                          sheet: Annotated[str | None, Form(max_length=100)] = None,
                          question: Annotated[str | None, Form(max_length=160)] = None,
@@ -570,7 +646,7 @@ def analyze_spreadsheet(file, sheet, question, export, workspace, locale, screen
         raise HTTPException(503, "Spreadsheet processing is unavailable") from error
 
 
-@app.post("/documents", dependencies=[Depends(authorize)])
+@uploads.post("/documents", dependencies=[Depends(authorize)])
 async def ingest(request: Request, response: Response, owner_id: OwnerNamespace = Form(...), document_id: Identifier = Form(...), file: UploadFile = File(...),
            x_allow_provider: bool = Header(default=False),
            x_qualification_reindex: bool = Header(default=False),
@@ -582,6 +658,9 @@ async def ingest(request: Request, response: Response, owner_id: OwnerNamespace 
                                    x_allow_provider, x_qualification_reindex, generation, version)
     except ParserUnavailable as exc:
         raise HTTPException(503, "Document processing interrupted") from exc
+
+
+app.include_router(uploads)
 
 
 def ingest_document(response, owner_id, document_id, file, x_allow_provider, x_qualification_reindex, generation, version):
