@@ -9,7 +9,7 @@ def test_snapshot_collects_counts_and_resources_without_copying_raw_logs(monkeyp
 
     def command(*args):
         if args[0] == "ps":
-            return {"database": database, "ai": ai, "worker": worker}.get(args[-1].split("=")[-1])
+            return {"database": database, "ai": ai, "worker": worker}.get(args[-1].split("=")[-1], "")
         if args[0] == "inspect":
             return "exited" if args[-1] == worker else "running healthy"
         if args[0] == "logs":
@@ -46,3 +46,29 @@ def test_docker_provider_logs_include_stderr_only_on_a_successful_command(monkey
     monkeypatch.setattr(subprocess, "run", lambda args, **_: subprocess.CompletedProcess(args, 0, "", "safe event"))
     assert monitor.docker("logs", "test") == "safe event"
     assert monitor.docker("inspect", "test") == ""
+
+
+def test_fpm_monitor_samples_private_storage_on_php_and_detects_stopped_pool(monkeypatch):
+    php = "4" * 12
+    api = "5" * 12
+    state = ["running"]
+    probes = []
+
+    def command(*args):
+        if args[0] == "ps":
+            return {"php": php, "api": api}.get(args[-1].split("=")[-1], "")
+        if args[0] == "inspect":
+            return state[0] if args[-1] == php else "running healthy"
+        if args[0] == "exec" and args[2] == "df":
+            probes.append(args[1])
+            return "device 100 95 5 95% /private"
+        return None
+
+    monkeypatch.setattr(monitor, "docker", command)
+    signals = monitor.snapshot("knowledge-verify-0123456789", 3000, 60)
+    assert probes == [php]
+    assert signals["php"] == "ready" and signals["api_storage_over_90_percent"] == 1
+    state[0] = "exited"
+    signals = monitor.snapshot("knowledge-verify-0123456789", 3000, 60)
+    assert signals["php"] == "unavailable" and signals["api_storage_over_90_percent"] == "unknown"
+    assert probes == [php]

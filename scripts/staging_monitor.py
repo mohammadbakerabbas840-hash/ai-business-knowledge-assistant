@@ -38,7 +38,7 @@ def readiness(port: int) -> str:
         return "unavailable"
 
 
-def resources(containers: dict[str, str]) -> dict[str, str | int]:
+def resources(containers: dict[str, str], *, upload_service: str = "api") -> dict[str, str | int]:
     signals: dict[str, str | int] = {"cpu_over_90_percent": "unknown", "memory_over_90_percent": "unknown"}
     if containers:
         stats = docker("stats", "--no-stream", "--format", "{{.CPUPerc}} {{.MemPerc}}", *containers.values())
@@ -49,7 +49,7 @@ def resources(containers: dict[str, str]) -> dict[str, str | int]:
     for service, path in {"database": "/var/lib/postgresql/data", "ai": "/app/data", "api": "/app/storage/app/private"}.items():
         name = f"{service}_storage_over_90_percent"
         signals[name] = "unknown"
-        if identifier := containers.get(service):
+        if identifier := containers.get(upload_service if service == "api" else service):
             report = docker("exec", identifier, "df", "-P", path)
             if report and (usage := re.search(r"\b(\d+)%\s", report)):
                 signals[name] = int(int(usage[1]) >= 90)
@@ -59,9 +59,11 @@ def resources(containers: dict[str, str]) -> dict[str, str | int]:
 def snapshot(project: str, port: int, window: int) -> dict[str, str | int]:
     signals: dict[str, str | int] = {"application": "unknown"}
     containers = {}
-    for service in SERVICES:
+    for service in (*SERVICES, "php"):
         identifier = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={project}",
                             "--filter", f"label=com.docker.compose.service={service}")
+        if service == "php" and identifier == "":
+            continue  # The default stack serves PHP directly in api.
         if not identifier or not re.fullmatch(r"[a-f0-9]{12,64}", identifier):
             signals[service] = "unknown"
             continue
@@ -89,7 +91,7 @@ def snapshot(project: str, port: int, window: int) -> dict[str, str | int]:
         if logs is not None:
             signals["provider_failures"] = sum(value not in {"none", "ok", "cancelled"}
                                                 for value in PROVIDER_FAULT.findall(logs))
-    signals.update(resources(containers))
+    signals.update(resources(containers, upload_service="php" if "php" in signals else "api"))
     return signals
 
 

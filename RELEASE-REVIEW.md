@@ -1,5 +1,9 @@
 # AI Business Knowledge Assistant production readiness review
 
+## Phase F corrective review - 27 December 2026
+
+**Production remains NO-GO.** The [Phase F local qualification](PHASE-F-QUALIFICATION.md) records the PHP-FPM policy fix, scanner cutover, proxy, OCR, monitoring and restore trials. Restricted PostgreSQL roles, network denials, filtered scanner traffic and bounded upload cleanup passed local checks. Pillow CVE-2026-137940, target networking, rotation between different fresh serials, off-host recovery and target acceptance remain open.
+
 ## Phase C targeted correction - 26 December 2026
 
 **Local verification completed with a transient reload failure. Production remains NO-GO.** The previous entry is historical. Both isolated Compose variants used the real ClamAV daemon throughout this pass.

@@ -1,5 +1,9 @@
 # Hosting and recovery runbook
 
+## Phase F corrective review - 27 December 2026
+
+Use the [Phase F qualification and operational checklist](PHASE-F-QUALIFICATION.md) with both compose.qualification.yaml and compose.scanners.yaml layered over the PHP-FPM candidate, scanner maintenance, ingress verification and recovery. Earlier development-server steps apply only to their stated lab profiles.
+
 The current release decision is **NO-GO for public hosting**. Use this procedure on an approved isolated Linux staging environment with synthetic data. The existing Compose file is a staging smoke configuration. Its Laravel HTTP process uses the development server.
 
 ## Phase C corrective qualification - 26 December 2026
