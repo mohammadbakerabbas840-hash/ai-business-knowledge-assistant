@@ -2,7 +2,7 @@
 
 ## Release candidate handoff
 
-Use the [consolidated manual accessibility checklist](ACCESSIBILITY-CHECKLIST.md) to record the outstanding owner observations. The earlier procedures and browser reports below are historical evidence.
+On 27 December 2026 the owner confirmed all six English and Arabic zoom cases with Windows Narrator, keyboard navigation, visible focus, responsive menus and Arabic RTL. No problems were reported in that scope. See the [checklist](ACCESSIBILITY-CHECKLIST.md) for the five remaining speech observations. The [28 December retest](PHASE-G-ACCEPTANCE.md#targeted-accessibility-corrections--28-december-2026) passed sampled contrast, 320-pixel reflow, reduced motion, focus return and accessibility-tree checks after targeted corrections. The earlier procedures and browser reports below are historical evidence.
 
 ## Rebuilt Linux frontend acceptance · 10 December
 

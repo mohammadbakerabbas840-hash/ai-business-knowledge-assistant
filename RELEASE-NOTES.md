@@ -1,6 +1,16 @@
 # Version 1.0 release candidate
 
+## Phase G review build | 27 December 2026
+
+This is an untagged, local candidate. The reviewed Phase F checkpoint is `dc99efb`. The review patch pins Carbon 3.17.0 for two CPU-exhaustion advisories and keeps the immutable scanner configuration LF on Windows checkouts. There is no schema or provider change. Rebuild PHP-FPM, migration, queue and scheduler images together and requalify the scanner route. A clean checkout must supply the same configuration bytes. Treat all earlier release claims as historical.
+
+New and legacy originals require valid screening. An unavailable or stale scanner can prevent uploads and readiness. Legacy data may require authorized re-screening. Local extractive answers and OCR require human source verification. See [current evidence and open gates](PHASE-G-ACCEPTANCE.md), including the unresolved Python audit. No release or deployment approval is implied.
+
 Feature development is frozen. This candidate consolidates the tested local application and its operating procedures. The release decision is recorded in the [release review](RELEASE-REVIEW.md).
+
+## Known limitation from final CV acceptance
+
+The owner confirmed all six programming languages with one relevant citation. Project descriptions and technologies were recovered. A completed-projects answer still included ongoing work and a separate AI-assisted development section. Check the cited status and section heading before describing work as complete.
 
 ## User-facing features
 
@@ -22,7 +32,7 @@ Feature development is frozen. This candidate consolidates the tested local appl
 
 The production build comparison measured 229,726 versus 232,578 gzip bytes for CSS and JavaScript linked by the initial signed-out page. All emitted JS and CSS chunks measured 229,726 versus 238,266 gzip bytes. These measurements compare local builds and cover transfer size.
 
-Release this update by deploying the reviewed frontend revision to the existing Vercel project. The server and database contracts are unchanged. Roll back by deploying the previous known-good frontend revision and checking sign-in, document preview, chat, and spreadsheet access.
+The historical frontend measurements above describe an earlier UI change. Release the current candidate only as a coordinated, qualified service set. Use the [rollback procedure](OPERATIONS-RUNBOOK.md) to preserve screening, identity and index compatibility.
 
 ## Runtime and recovery
 
@@ -32,7 +42,7 @@ Release this update by deploying the reviewed frontend revision to the existing 
 
 ## Release boundaries
 
-The local candidate can be exercised with synthetic data and no API credentials. Browser automation covers selected accessibility workflows. Manual English and Arabic screen-reader and zoom observations remain pending. Live provider qualification of this candidate requires separate budget approval. Public hosting remains **NO-GO** until the intended environment is qualified and deployment is authorized.
+The local candidate can be exercised with synthetic data and no API credentials. Browser automation covers selected accessibility workflows. The owner confirmed all six English and Arabic Narrator, navigation and zoom cases. The 28 December candidate improves contrast, notification wrapping, review focus and live feedback. [Workflow-specific Narrator observations](ACCESSIBILITY-CHECKLIST.md#remaining-evidence-for-the-accessibility-gate) remain open. Live provider qualification of this candidate requires separate budget approval. Public hosting remains **NO-GO** until the intended environment is qualified and deployment is authorized.
 
 The portfolio rehearsal exposed an unrelated handbook citation for a question about a missing role. The corrected local extractive selector requires the requested identity terms to appear together in a candidate passage. Six further English and Arabic absent-fact probes now abstain, and the cross-owner denial still passes. The original 100-case holdout and all 61 existing generalization cases retained their verified outcomes. [Release review](RELEASE-REVIEW.md#identity-evidence-correction)
 

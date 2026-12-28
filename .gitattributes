@@ -1,1 +1,2 @@
 scripts/qualification-bootstrap.sh text eol=lf
+scripts/qualification-clamd.conf text eol=lf

@@ -74,7 +74,11 @@ export function WorkspaceReviews({ subject, request, onDiscuss, initialId }: {
     const element = dialog.current;
     if (editing || detail) {
       if (element && !element.open) element.showModal();
-    } else if (element?.open) element.close();
+    } else if (element?.open) {
+      element.close();
+      // A request opened from another view has lost its original trigger.
+      if (document.activeElement === document.body) document.getElementById('workspace-heading')?.focus();
+    }
   }, [editing, detail]);
 
   async function run(action: () => Promise<void>) {

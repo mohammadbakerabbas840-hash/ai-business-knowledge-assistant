@@ -1,4 +1,7 @@
 
+
+**Version 1.0 local candidate, 27 December 2026. Public release is on hold.** Use the [strict installation guide](DEPLOYMENT.md), [system boundaries](ARCHITECTURE.md), [acceptance evidence and release gates](PHASE-G-ACCEPTANCE.md) and [manual checklist](ACCESSIBILITY-CHECKLIST.md). Existing demo URLs, hosting diagrams and historical project checkboxes below refer to earlier environments. They do not attest to this candidate.
+
 # AI Business Knowledge Assistant
 
 An AI-powered enterprise knowledge management platform designed to help organizations analyze documents, retrieve information, generate business insights, and collaborate securely.

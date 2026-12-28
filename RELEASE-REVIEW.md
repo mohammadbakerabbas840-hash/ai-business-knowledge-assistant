@@ -1,5 +1,29 @@
 # AI Business Knowledge Assistant production readiness review
 
+## Phase G | Local source review approved, 27 December 2026
+
+**Production NO-GO.** The [current decision record](PHASE-G-ACCEPTANCE.md) supersedes earlier measurements for this candidate. The local Phase F checkpoint and the uncommitted Phase G changes have different evidence scopes. The owner approved independent source review for all seven phases. The original Phase G review archive is preserved. This approval does not authorize a commit, tag or hosted action.
+
+**Manual acceptance evidence.** The owner confirmed 6/6 passes across English and Arabic at 100%, 200% and 400% browser zoom, including Windows Narrator announcements, keyboard navigation, visible focus, responsive layouts, menu accessibility and Arabic RTL. No problems were observed within this scope. The [five remaining observations](ACCESSIBILITY-CHECKLIST.md#remaining-evidence-for-the-accessibility-gate) are specific to Narrator speech.
+
+**28 December accessibility retest.** The owner authorized targeted corrections after independent source approval. The [Phase G addendum](PHASE-G-ACCEPTANCE.md#targeted-accessibility-corrections--28-december-2026) records 162 passing checks across 95 Chrome states, 91 at 320 CSS pixels. Corrections cover control and placeholder contrast, review focus, notification reflow, document and search feedback and the unread count. The production build, two frontend unit checks and translation audit passed. These changes await independent review. Keep the Pillow advisory, all other mandatory gates and production NO-GO in force.
+
+### Local CV evidence correction | 28 December 2026, uncommitted
+
+A synthetic one-page PDF reproduced both user reports. All 13 text lines survived extraction and the indexed chunk retained them in order. The local ranker split the chunk into independent lines. The programming-language field scored 6. Four irrelevant lines scored 3 each, exactly half the best score, so the weak-evidence filter kept them. For the projects question the name, profile URL and heading each scored 3 while the descriptions and technology names scored zero.
+
+The adaptive local selector now recognizes focused English profile questions, selects the matching field or contiguous project evidence and keeps page and document identity. In the fixture the language citation narrowed from five excerpts to line 4 alone. The two project quotes resolve to lines 8–9 and 10–11. The tests check streaming and ordinary responses, exact preview text, cross-owner denial, unrelated profiles, instruction filtering, overlapping chunks, line wrapping, empty sections and compound questions. No PDF parser, stored chunk, embedding, authorization, quarantine, provider, dependency or CI changes. Existing intact indexes need no reindexing.
+
+Linux Python 3.14.11 passed 498 tests including 12 focused cases. The four database-only skips passed separately against disposable PostgreSQL with pgvector. Both frozen 100-case suites retained 100/100, exact citation precision and recall, 30/30 abstentions and 10/10 isolation cases each. Eight additional holdouts passed 68/68. All non-timing benchmark outputs matched the baseline, including the existing 84.62% micro citation precision on the paraphrase-generalization-v2 holdout and the separate imperfect experimental corrective-retrieval matrix. No broad accuracy claim.
+
+This first test used synthetic data. The owner performed the separate private retest below. The selector expects recognizable fields and project structure, uses bounded verbatim excerpts and does not join across source boundaries. Missing text, unusual columns, nonstandard labels or project descriptions split across chunks can still require a sanitized layout sample. The original accessibility review archive remains unchanged. The final scope decision follows. All existing release blockers remain in force.
+
+**28 December final owner retest.** The owner accepted primary CV retrieval. The languages question passed completely with all six languages and one relevant citation. Project descriptions and technologies were retrieved, but the completed-project answer still included an ongoing project and the AI-assisted development section. Both are open evidence-selection limitations. Do not infer completion from inclusion in the answer. No further retrieval changes are planned for this candidate.
+
+The [Phase G handoff](PHASE-G-ACCEPTANCE.md#cv-manual-retest-and-publication-handoff--28-december-2026) separates manual results from the synthetic checks. All 21 focused cases, 507 Linux tests and four separately run pgvector cases passed on the filtered build. Both frozen sets and 68 holdouts retained their results. The final documentation update leaves executable code unchanged. The [single Narrator checklist](ACCESSIBILITY-CHECKLIST.md#remaining-evidence-for-the-accessibility-gate) is the remaining manual accessibility record. Keep publication on hold until the release candidate is approved and hosting triggers are verified.
+
+**Open release gates.** Pillow CVE-2026-137940 still blocks the mandatory Python audit. Keep the separate OCR review, hosted CI, restricted live-provider qualification, target security, scanner rotation, monitoring, remote storage and off-host recovery gates open. The deadline remains 1 January 2027 at 23:59 Beirut time.
+
 ## Phase F corrective review - 27 December 2026
 
 **Production remains NO-GO.** The [Phase F local qualification](PHASE-F-QUALIFICATION.md) records the PHP-FPM policy fix, scanner cutover, proxy, OCR, monitoring and restore trials. Restricted PostgreSQL roles, network denials, filtered scanner traffic and bounded upload cleanup passed local checks. Pillow CVE-2026-137940, target networking, rotation between different fresh serials, off-host recovery and target acceptance remain open.

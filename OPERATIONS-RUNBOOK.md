@@ -1,5 +1,16 @@
 # Hosting and recovery runbook
 
+## Phase G | Restricted recovery and rollback
+
+Use the [strict installation guide](DEPLOYMENT.md) and [acceptance record](PHASE-G-ACCEPTANCE.md). Keep app, queue and scheduler on the same lock. Stop on an audit failure. Preserve the last trusted scanner serial and signature time outside the route directory. Keep authentication and screening required even during recovery.
+
+1. Close ingress and stop the scheduler. Drain jobs, verify no pending indexing or unacknowledged revocations and investigate failed jobs. Stop worker, API, PHP and AI writers. Record UTC cutoff, release and image digests, row counts, role and grant definitions and scanner policy. Preserve the private application encryption key separately.
+2. Dump as the migration owner with `pg_dump -Fc --no-owner --no-acl`. Snapshot private originals and index while the write barrier holds. Save nonsecret service definitions. Check file counts, archive safety and SHA-256 for every part before use. Encrypt and authenticate off-host copies with independently held keys. Prove retention and restoration before relying on them.
+3. Restore into a different empty database, project, network and volumes. Recreate roles using controlled bootstrap. Restore as migrator with `pg_restore --single-transaction --exit-on-error --no-owner --no-acl`. Apply reviewed migrations and grants. Restore originals as UID 33 and index as UID 12002 in this volume profile. Compare every file hash and table count. Keep snapshots private. R2 version selection and separate pgvector restoration need their own coordinated snapshot proof.
+4. Use current signed scanner databases and fresh probes. Check parser and service identities, readiness and `documents:audit-index`. Require zero mismatches, cross-tenant denial, preserved quarantine, working citations and a new screened upload. Reconcile through the authenticated worker. Never indiscriminately retry failed jobs.
+5. If a cutover fails, stop writes immediately. Verify the previous stack and private snapshot before reconnecting traffic. Reconcile any post-cutoff writes explicitly. Never downgrade to unscreened code, an expired signature or a vulnerable dependency to regain availability. Where a secure prior build is unavailable, stay offline. The local drill switched back to its unchanged synthetic source without exporting restored-test writes. There is no claim of live data convergence.
+6. Monitor liveness separately from readiness, admission and signature age, failed jobs, revocations, CPU, disk, memory, upload capacity, streaming and budget failures. Exercise duplicate suppression, recovery and real delivery to the on-call destination. Do not record credentials, prompts, payloads or originals in alerts.
+
 ## Phase F corrective review - 27 December 2026
 
 Use the [Phase F qualification and operational checklist](PHASE-F-QUALIFICATION.md) with both compose.qualification.yaml and compose.scanners.yaml layered over the PHP-FPM candidate, scanner maintenance, ingress verification and recovery. Earlier development-server steps apply only to their stated lab profiles.

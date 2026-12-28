@@ -35,7 +35,7 @@ from malware import MalwareDetected, SCREENING_POLICY, ScannerUnavailable, scan_
 from retrieval import context, corrective_context, keyword_match, keyword_terms, multilingual_enabled, normalized_text, price_subject, rank, setting, supports_price, vector_norm
 from retrieval import requested_leave_extension, requested_policy_subjects, supports_leave_extension, supports_policy_extension
 from retrieval import asks_extension_approver_without_subject, requested_patent_subject, states_extension_approval, supports_patent_ownership
-from retrieval import identity_terms, requested_identity_subject
+from retrieval import identity_terms, profile_evidence, requested_identity_subject
 from retrieval import count_subject, direct_field_subject, labeled_field_matches, supports_count, supports_field
 from evidence import checked_claims, instruction_like, screening_enabled
 from query_router import Intent, Route, calculate, classify
@@ -1494,6 +1494,9 @@ def local_answer(rows, question, query, *, overview=False, summary=False):
     if os.getenv("RAG_LOCAL_EVIDENCE", "adaptive") == "legacy":
         ranked = [item[2] for item in candidates]
     else:
+        profile = None if overview else profile_evidence(rows, question)
+        if profile is not None:
+            candidates = [(1, set(), item) for item in profile]
         ranked = local_evidence(candidates, prune_weak=not summary and count is None)
     ranked = select_context(ranked) if overview else ranked[:5]
     if implicit_approval and (len({row["document"] for row in rows}) != 1

@@ -559,6 +559,7 @@ export const featureCopy = {
   "Search": "بحث",
   "Search conversations": "البحث في المحادثات",
   "Search mode": "نوع البحث",
+  "Search results displayed": "عدد نتائج البحث المعروضة",
   "Search shared conversation titles": "البحث في عناوين المحادثات المشتركة",
   "Search shared conversations": "البحث عن محادثات مشتركة",
   "Search term": "عبارة البحث",

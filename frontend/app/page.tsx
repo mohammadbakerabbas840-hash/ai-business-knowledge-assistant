@@ -1574,7 +1574,7 @@ export default function Workspace() {
         <input type="checkbox" checked={showPrevious} onChange={event => setShowPrevious(event.target.checked)} />{t("Show previous versions")}</label>}
       <div className={'documentGrid' + (gridDocuments ? ' documentTiles' : '')}>{visibleDocuments.map(doc => <div className="document" key={doc.id}>
         <label><input type="checkbox" disabled={doc.status !== 'ready' || doc.screening_eligible === false || !!busy || (ready.length >= 20 && !selected.includes(doc.id))} checked={selected.includes(doc.id)} onChange={event => setSelected(current => event.target.checked ? [...current, doc.id] : current.filter(id => id !== doc.id))} /><FileMark name={doc.name} /><span dir="auto">{ready.includes(doc.id) ? `${ready.indexOf(doc.id) + 1}. ` : ''}{doc.name}</span></label>
-        <span className={'status ' + doc.status}>{documentStatusText(doc)}</span>
+        <span role="status" aria-label={doc.name} className={'status ' + doc.status}>{documentStatusText(doc)}</span>
         {doc.publication_state === 'draft' && <span className="status">{t("Draft")}</span>}
         {doc.expires_on && <span className="status">{doc.expires_on < today ? (t("Expired") + " ") : (t("Expires") + " ")}{doc.expires_on}</span>}
         {(doc.folder || !!doc.tags?.length) && <p className="muted" dir="auto">{[doc.folder, ...(doc.tags ?? [])].filter(Boolean).join(' · ')}</p>}

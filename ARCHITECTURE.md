@@ -1,10 +1,14 @@
 # System architecture
 
-## OCI ARM64 deployment candidate
+## Strict local candidate
 
-The [deployment guide](DEPLOYMENT.md) describes the proposed Vercel Hobby and Oracle Always Free topology and its release gates. The OCI overlay keeps PostgreSQL on an internal storage network. nginx, PHP-FPM, the Laravel worker and FastAPI communicate on the internal application network. FastAPI has a separate egress network for model providers. The parser remains network-disabled and uses the shared Unix socket. Caddy alone publishes ingress ports and defaults to loopback. PostgreSQL, private uploads and the vector index retain separate persistent directories. The database and worker keep their existing application and authorization contracts.
+The [installation guide](DEPLOYMENT.md) uses four Compose layers. The browser reaches the same-origin Next.js workspace. The local test also uses a separate loopback HTTPS path to exercise the API proxy. A single public ingress with the complete frontend path still requires target qualification.
 
-In the split topology the browser still calls same-origin `/api/*` through Next.js. Vercel forwards the request to Caddy on a separate HTTPS origin. The alternative `oci-frontend` profile runs the original same-origin path on the same OCI VM, with Caddy proxying to Next.js and Next.js rewriting `/api/*` to private nginx. Choose the target only after upload, streaming, cancellation and capacity qualification. No retrieval, authorization, authentication or localization changes are needed by either Compose profile.
+- PostgreSQL belongs to an internal SQL network. Only one-shot provisioning uses bootstrap and migration credentials. PHP-FPM, worker and scheduler use a restricted runtime account. The scheduler enqueues bounded reconciliation and has no AI token.
+- nginx reaches FPM through a private 0660 socket. PHP and the queue worker reach authenticated FastAPI on the processing network. FastAPI cannot directly access application SQL, FastCGI or originals. The application owns private bytes. A separate persistent index holds tenant-scoped evidence.
+- The scan gateway reconstructs allowed operations and pins the selected immutable ClamAV slot. Only the operator changes its read-only route. Screening binds identity, version, digest, generation and freshness. Loss of eligibility blocks original access and evidence use. Reconciliation preserves revocation.
+- FastAPI verifies the non-root parser on the same Unix connection before sending content. Protocol 3 requires landlock-seccomp-v1. The parser has no network or shared data volumes. A bounded scratch area, worker limits and process cleanup complement kernel policy. These controls do not guarantee containment of every compromised native library.
+- Local selection uses no paid service. Both processing and scanner networks are internal. Provider qualification would require a separately approved, constrained egress design, fresh consent, reservations and identity checks.
 
 The browser uses a same-origin API. Laravel decides which documents a caller may use. FastAPI receives the authorized identifiers, retrieves passages and validates citations before Laravel makes a completed answer available to the workspace.
 
@@ -22,7 +26,10 @@ flowchart LR
     API --> AI
     AI --> Index[(Persistent SQLite search index)]
     AI --> Parser[Network-isolated parser over Unix socket]
-    AI --> Providers[Configured provider APIs]
+    AI --> Gate[Filtered scan gateway]
+    Gate --> Slots[Private ClamAV slots]
+    Scheduler --> DB
+    AI -. separately approved only .-> Providers[External providers]
 ```
 
 ## Boundaries and data ownership

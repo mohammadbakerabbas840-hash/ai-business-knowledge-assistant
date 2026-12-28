@@ -158,6 +158,117 @@ def supports_field(subject: str, passage: str) -> bool:
     return bool(statement and _field_name_matches(subject, statement[1]))
 
 
+# Local extractive answers normally score individual sentences. In a structured
+# profile the relevant words may occur only in a field label or section heading.
+_PROFILE_TERMS = set((
+    "programming language languages projects technologies technology tech stack tools "
+    "applicant candidate he she they has have did were know knows use used list listed "
+    "build built complete completed develop developed work worked speak"
+).split())
+_PROJECTS = re.compile(r"(?:(?:selected|personal|academic|technical|software|key|featured|recent|completed|ongoing|current) )?projects\s*:?", re.I)
+_PROFILE_END = re.compile(
+    r"(?:(?:professional|work|technical|relevant|soft|other) )?"
+    r"(?:experience|employment|education|skills|certifications?|courses|awards|languages|"
+    r"interests|publications|references|activities|achievements|volunteering|training|"
+    r"ai[\s\u2010\u2011\u2013-]+assisted development)\b(?:\s*:.*)?$", re.I
+)
+_FIELD_PREFIX = r"(?:[-\u2022\u25aa\u25cf\u25e6\uf0b7*]\s*)?"
+_LANGUAGE_FIELD = r"languages?\s*(?:[:|\u2013\u2014-]\s*(.*))?$"
+_PROGRAMMING = re.compile(_FIELD_PREFIX + r"programming\s+" + _LANGUAGE_FIELD, re.I)
+_SKILL_LANGUAGES = re.compile(_FIELD_PREFIX + _LANGUAGE_FIELD, re.I)
+_UNFINISHED = re.compile(
+    r"\b(?:ongoing|in[ -]progress|under development|not (?:yet )?completed)\b|"
+    r"\b\d{4}\s*[-\u2013\u2014]\s*(?:present|current)\b", re.I
+)
+_PROJECT_DETAIL = re.compile(
+    r"^(?:status\s*:|[-•*]\s+|(?:built|created|developed|implemented|designed|deployed|maintained|"
+    r"technologies|tech stack|tools|stack|used)\b)", re.I
+)
+
+
+def profile_evidence(rows: Sequence[Passage], question: str) -> list[dict] | None:
+    """Return exact, location-local quotes, [] for empty sections, or None for ordinary ranking."""
+    if not re.search(r"\b(?:programming|projects)\b", question, re.I):
+        return None
+    words = terms(question)
+    languages = "programming" in words and bool(words & {"language", "languages"})
+    projects = "projects" in words and bool(words & {"technologies", "technology", "stack", "tools"})
+    if not (languages or projects):
+        return None
+
+    # A name can narrow already authorized documents, but is not itself evidence.
+    person = re.search(r"\b(?:does|did|has|have|can) ([\w'-]+(?: [\w'-]+){0,3}?) "
+                       r"(?:know|use|build|built|completed?|develop(?:ed)?|work(?:ed)?|speak)\b", lexical_form(question))
+    name = terms(person[1]) if person else set()
+    name -= {"applicant", "candidate", "he", "she", "they"}
+    # Leave questions with additional facets to the ordinary multi-evidence ranker.
+    if words - name - _PROFILE_TERMS:
+        return None
+
+    completed_only = projects and "completed" in words
+    found = False
+    quotes = []
+    previous = None
+    for row in rows:
+        if row["document"] != previous:
+            previous = row["document"]
+            in_projects = False
+            # Never borrow a section from another selected document.
+            matches = not name or any(name <= terms(line) for line in row["content"].splitlines()[:5]
+                                      if not re.search(r"https?://|@", line))
+        text = row["content"]
+        lines = list(re.finditer(r"[^\r\n]+", text))
+
+        def emit(start: int, end: int) -> None:
+            if not matches:
+                return
+            quote = text[start:end].strip()
+            if quote and len(quote) <= 700 and not instruction_like(quote):
+                quotes.append({"document": row["document"], "location": row["source"], "excerpt": quote})
+
+        through = -1
+        for i, line in enumerate(lines):
+            if i <= through:
+                continue
+            value = line[0].strip()
+            following = lines[i + 1][0].strip() if i + 1 < len(lines) else ""
+            if projects and _PROJECTS.fullmatch(value):
+                found = True
+                in_projects = not (completed_only and value.casefold().startswith(("ongoing ", "current ")))
+                continue
+            label = _PROGRAMMING.fullmatch(value)
+            # A standalone "Languages" field may describe spoken languages.
+            if not label and i and re.fullmatch(r"technical skills\s*:?", lines[i - 1][0].strip(), re.I):
+                label = _SKILL_LANGUAGES.fullmatch(value)
+            if label or _PROFILE_END.fullmatch(value) or instruction_like(value):
+                in_projects = False
+            if languages and label:
+                found = True
+                if label[1]:
+                    emit(line.start(), line.end())
+                elif (following and not _PROFILE_END.fullmatch(following) and not _PROJECTS.fullmatch(following)
+                      and not re.match(r"(?:https?://|www\.)", following, re.I)):
+                    emit(line.start(), lines[i + 1].end())
+            if not in_projects or not value or re.match(r"(?:https?://|www\.)", value, re.I):
+                continue
+            # A title and its description may be separate PDF lines. Keep the
+            # original span, including wrapping, so preview can find the quote.
+            through = i
+            while through + 1 < len(lines):
+                next_line = lines[through + 1][0].strip()
+                if _PROFILE_END.fullmatch(next_line) or _PROJECTS.fullmatch(next_line) or _PROGRAMMING.fullmatch(next_line):
+                    break
+                if not _PROJECT_DETAIL.match(next_line) and not (through > i and next_line[:1].islower()):
+                    break
+                through += 1
+            # Reject the entire entry so a prototype bullet cannot lose its status.
+            if completed_only and _UNFINISHED.search(text, line.start(), lines[through].end()):
+                continue
+            if through > i or re.search(r"\b(?:using|with|built|developed|implemented)\b", value, re.I):
+                emit(line.start(), lines[through].end())
+    return quotes if found else None
+
+
 def _count_key(subject: str) -> str:
     # Normalize the noun while keeping qualifiers such as full-time and temporary.
     prefix, separator, noun = " ".join(subject.replace("-", " ").split()).removeprefix("total ").rpartition(" ")

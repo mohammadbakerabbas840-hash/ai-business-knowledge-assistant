@@ -12,7 +12,7 @@ type Inbox = { data: Item[]; unread: number; next_before: number | null; enabled
 type Request = <T>(path: string, method?: string, body?: object) => Promise<T>;
 
 const messages = {
-  en: { bell: 'Notifications', center: 'Notification center', open: 'Open notification center', loading: 'Loading notifications…',
+  en: { unread: 'Unread notifications', bell: 'Notifications', center: 'Notification center', open: 'Open notification center', loading: 'Loading notifications…',
     empty: 'No notifications.', close: 'Close', read: 'Mark as read', readAll: 'Mark all as read', older: 'Older notifications',
     enabled: 'Receive new review notifications', mentions_enabled: 'Receive new mention notifications',
     error: 'Could not load or update notifications.', retry: 'Refresh', mention: 'You were mentioned in a discussion',
@@ -30,7 +30,7 @@ const messages = {
     document_uploaded: 'Your upload was received', document_indexed: 'A document finished indexing', document_index_failed: 'A document could not be indexed',
     document_retry_completed: 'A document finished indexing after a retry', document_version_indexed: 'A document version finished indexing',
     document_version_published: 'A document version was published' },
-  ar: { bell: 'الإشعارات', center: 'مركز الإشعارات', open: 'فتح مركز الإشعارات', loading: 'جارٍ تحميل الإشعارات…',
+  ar: { unread: 'الإشعارات غير المقروءة', bell: 'الإشعارات', center: 'مركز الإشعارات', open: 'فتح مركز الإشعارات', loading: 'جارٍ تحميل الإشعارات…',
     empty: 'لا توجد إشعارات.', close: 'إغلاق', read: 'وضع علامة مقروء', readAll: 'وضع علامة مقروء على الكل',
     older: 'الإشعارات الأقدم', enabled: 'تلقي إشعارات المراجعة الجديدة', mentions_enabled: 'تلقي إشعارات الإشارات الجديدة',
     error: 'تعذّر تحميل الإشعارات أو تحديثها.', retry: 'تحديث', mention: 'أشار إليك أحد الأعضاء في مناقشة',
@@ -128,6 +128,7 @@ export function ReviewNotifications({ request, onOpen, locale = 'en', overviewTa
           }} /> {copy[preference]}{' '}</label>)}
         <button type="button" disabled={loading || !inbox.unread}
           onClick={() => void refresh(undefined, () => request('/review-notifications/read', 'PATCH', { all: true }))}>{copy.readAll}</button></p>}
+        <span className="visuallyHidden" role="status">{inbox && <>{copy.unread} {number.format(inbox.unread)}</>}</span>
         {list()}
         {inbox?.next_before && <button type="button" disabled={loading} onClick={() => void refresh(inbox.next_before ?? undefined)}>{copy.older}</button>}
       </>}
