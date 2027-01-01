@@ -1,19 +1,40 @@
-# Manual accessibility acceptance
+# Manual accessibility acceptance | Version 1.0
 
-**Status: pending owner observation.** Use the release-candidate stage at `https://localhost:18457/` with its approved local test CA, synthetic accounts and the [portfolio fixtures](PORTFOLIO-DEMO.md). Use the Chrome or Edge browser Zoom menu. Record the browser and version, screen reader and voice, language, theme, zoom, observed result and pass or fail for each case.
+## Owner-confirmed results, 27 December 2026
 
-Start Windows Narrator with `Ctrl+Windows+Enter`, or use NVDA. Use `Tab` and `Shift+Tab` for focus, `Enter` or `Space` to activate a control, and `Escape` to dismiss a dialog. Run the first pass at 100% in English. Switch the account language to Arabic, enable an Arabic voice and repeat.
+**Six of six manual language and zoom combinations passed.** The owner reported successful Windows Narrator announcements, keyboard navigation, visible focus indicators, responsive layouts and menu access, including Arabic RTL presentation. No accessibility problems were observed in the reported checks.
 
-| Workflow | Action | Pass criterion |
-| --- | --- | --- |
-| Authentication | Read the sign-in controls, submit invalid credentials and retry with the synthetic account. | Field labels and errors are announced, with keyboard focus still usable. Successful sign-in reaches workspace navigation. |
-| Navigation | Move between Overview, Documents, Search, Chat, Spreadsheet analytics and Reviews. | Focus is visible and follows reading order. View names and headings are announced. |
-| Documents and search | Open a matched passage, move through the preview, then press Escape. If a failed synthetic upload is available, activate its retry control. | Results, source and status are understandable. The dialog keeps keyboard focus until dismissal and returns it to the trigger. |
-| Chat | Ask the demo question. In an approved slow synthetic fixture, use Stop generation, then Retry. Open the saved citation. | Changes in status, provisional content and the cited final answer are understandable without repeated announcements. Retry and stop work by keyboard. |
-| Spreadsheet analytics | Run the demo analysis, navigate chart controls and result table, then open an export. | Values are available through keyboard controls or the table. Headers and export controls have understandable names. |
-| Sharing, discussions and reviews | Open a shared conversation from an authorized second account, post a reply and open an assigned review. | Statuses and actions are understandable. Focus returns after dialog dismissal. A revoked grant removes restricted content on refresh. |
-| Notifications | Open the notification menu, mark an item as read and switch the interface language. | The unread count and changed state are announced. Filenames, email addresses and digits read in the expected direction in Arabic. |
-| Zoom and reflow | Repeat key workflows at 200% and 400% in both languages. Set a viewport near 1280 CSS pixels at 100% before the 400% check. | At about 320 CSS pixels of effective width, ordinary content and controls remain reachable. Any table scrolling stays within a keyboard-accessible region. |
-| Contrast and motion | Check light and dark themes and visible focus. Turn on Windows reduced motion and repeat menus and chat. | Normal text meets 4.5:1 where applicable. Large text and relevant controls meet 3:1. Focus remains visible and nonessential motion respects the system setting. |
+| Language | 100% browser zoom | 200% browser zoom | 400% browser zoom |
+| --- | --- | --- | --- |
+| English | Pass | Pass | Pass |
+| Arabic (RTL) | Pass | Pass | Pass |
 
-Record any skipped case as pending and include the observed reason. The automated browser results are in the [product review](PRODUCT-REVIEW.md).
+These are owner observations. The owner did not report exact spoken phrases, browser version, voice, theme or starting viewport width. The 400% observation establishes actual zoom testing. A precise 320 CSS pixel reflow measurement cannot be inferred from the zoom setting alone.
+
+### Remaining evidence for the accessibility gate
+
+This is the final checklist. Only the **spoken experience** remains for these five workflows. The CV retest is complete and separate from these checks. Each row is pending in both languages unless you already heard it and can report it. No repeat of zoom, menus, layout, color measurement, motion settings or keyboard-only navigation is requested. The [acceptance record](PHASE-G-ACCEPTANCE.md) contains the automated results.
+
+**Setup.** On the test PC, use [the local site](http://127.0.0.1:35930/) in Chrome. Refresh an older tab with Ctrl+Shift+R. All views share this address. Press Ctrl+Windows+Enter to start Narrator. Choose the matching voice in Ctrl+Windows+N. Use **Interface language / لغة الواجهة** for Arabic. Use Tab or Shift+Tab to move, Enter or Space to activate, Escape to close and Caps Lock+Tab to repeat the current item. Caps Lock+Space toggles scan mode. Use any comfortable zoom. Never share a password or token.
+
+Use fictional accounts and only [company-policy.txt](samples/company-policy.txt) and [portfolio-revenue.csv](samples/portfolio-revenue.csv). If indexing is unavailable, mark the affected item blocked and request a fresh signed scanner snapshot. Do not bypass scanning. For each row report **English pass/fail/blocked** and **Arabic pass/fail/blocked**. A pass means you could understand the listed information without looking at the screen. Report silent, repeated, misleading or jumbled speech with the step and language. Exact wording may differ.
+
+| # | Page and action | Listen for | EN / AR |
+| --- | --- | --- | --- |
+| 1 | **Sign in / تسجيل الدخول → Home / الرئيسية**. Enter a fictional invalid login, then sign in with a local synthetic account or create one. Use H in scan mode. | Email and protected password are distinguishable. Password characters stay private. Hear the localized error and then the correct Home heading. | Pending / Pending |
+| 2 | **Documents / المستندات → Search / البحث**. Upload the handbook, listen until Ready, preview it, then search for `annual leave` and `xzqmissing`. | The file and its status are understandable together. Hear the preview title, a useful result count, the matched passage when opened and a clear empty result. A fast upload may skip intermediate states. | Pending / Pending |
+| 3 | **AI Assistant / المساعد الذكي**. Select the handbook in Sources. Ask “How many days of annual leave?” or “كم يومًا تبلغ الإجازة السنوية؟”. Open the citation. To hear Stop on the local timing fixture, append ` runtime-fixture progress 2c017ffa` to the English question, activate Stop generation and send the retained draft again. | Understand source selection, progress, interruption and the final answer without the whole response being repeatedly read. The handbook says 20 paid days for full-time employees. Hear a meaningful citation and its evidence. | Pending / Pending |
+| 4 | **Spreadsheet analytics / تحليل جداول البيانات → Business reports / تقارير الأعمال**. Sum Revenue by Department in the sample CSV. Use Ctrl+Alt+arrow keys in the table. Read the chart controls, then a handbook report, its source and export actions. | Hear the chart purpose or table alternative, headers paired with Sales 23 and Ops 4, the report source and distinct format names. No need to redownload files. | Pending / Pending |
+| 5 | **Conversations / المحادثات → Reviews / المراجعات → Notifications / الإشعارات**. Use a second synthetic member in a private window. In the shared organization, share a conversation, mention the member and request review. As recipient open Notifications, mark all read, then open the assigned review and submit a decision. | Hear the recipient and sharing state, mention, review assignment, unread count changing to zero and decision. Names, numbers and Arabic text should make sense in order. | Pending / Pending |
+
+### Reply once with the five results
+
+For each blank use Pass, Fail or Blocked. Add a short description only for a failure or blocker. When speech is too fast to assess or a fixture is unavailable, mark that observation Blocked. Do not include private text, passwords or account details.
+
+```text
+1 Sign-in and Home          EN ___   AR ___
+2 Documents and search      EN ___   AR ___
+3 Chat, Stop and citation   EN ___   AR ___
+4 Spreadsheet and report    EN ___   AR ___
+5 Sharing and review alerts EN ___   AR ___
+```

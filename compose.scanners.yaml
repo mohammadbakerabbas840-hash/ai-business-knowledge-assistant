@@ -1,0 +1,42 @@
+# Private, immutable scanner slots. Each network has only its slot and the gateway.
+x-scanner: &scanner
+  image: clamav/clamav@sha256:e52e6f2993b54546561fc1f574e5ceba98c05f1b09fc74471f54297cabb3f89b
+  user: clamav
+  entrypoint: ["clamd", "-c", "/slot.conf"]
+  read_only: true
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777"]
+  cpus: 2.0
+  mem_limit: 4g
+  pids_limit: 96
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  stop_grace_period: 40s
+  healthcheck:
+    test: ["CMD-SHELL", "printf 'nPING\\n' | nc -w 2 127.0.0.1 3310 | grep -qx PONG"]
+    interval: 5s
+    timeout: 3s
+    retries: 3
+    start_period: 90s
+
+services:
+  scan-blue:
+    <<: *scanner
+    networks: [blue]
+    volumes:
+      - ./scripts/qualification-clamd.conf:/slot.conf:ro
+      - blue-data:/var/lib/clamav:ro
+  scan-green:
+    <<: *scanner
+    networks: [green]
+    volumes:
+      - ./scripts/qualification-clamd.conf:/slot.conf:ro
+      - green-data:/var/lib/clamav:ro
+
+volumes:
+  blue-data:
+    external: true
+    name: ${BLUE_SIGNATURE_VOLUME:?Supply verified scanner snapshot}
+  green-data:
+    external: true
+    name: ${GREEN_SIGNATURE_VOLUME:?Supply verified scanner snapshot}

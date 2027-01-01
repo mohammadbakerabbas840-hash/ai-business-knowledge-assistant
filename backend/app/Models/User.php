@@ -18,7 +18,7 @@ class User extends Authenticatable
     /** @use HasFactory<UserFactory> */
     use HasApiTokens, HasFactory, Notifiable;
 
-    protected $attributes = ['locale' => 'en'];
+    protected $attributes = ['locale' => 'en', 'allows_provider_processing' => false];
 
     /**
      * Get the attributes that should be cast.
@@ -30,6 +30,7 @@ class User extends Authenticatable
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'allows_provider_processing' => 'boolean',
         ];
     }
 }

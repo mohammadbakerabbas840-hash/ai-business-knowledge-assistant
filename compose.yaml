@@ -1,3 +1,11 @@
+x-provider-qualification: &provider-qualification
+  AI_PROVIDER_QUALIFICATION_ONLY: ${AI_PROVIDER_QUALIFICATION_ONLY:-false}
+  AI_PROVIDER_QUALIFICATION_ORG_ID: ${AI_PROVIDER_QUALIFICATION_ORG_ID:-}
+  AI_PROVIDER_QUALIFICATION_OPERATOR_ID: ${AI_PROVIDER_QUALIFICATION_OPERATOR_ID:-}
+  AI_PROVIDER_QUALIFICATION_DOCUMENT_ID: ${AI_PROVIDER_QUALIFICATION_DOCUMENT_ID:-}
+  AI_PROVIDER_QUALIFICATION_DOCUMENT_SHA256: ${AI_PROVIDER_QUALIFICATION_DOCUMENT_SHA256:-}
+  AI_PROVIDER_QUALIFICATION_MODELS: ${AI_PROVIDER_QUALIFICATION_MODELS:-}
+
 services:
   database:
     image: postgres:17
@@ -13,8 +21,13 @@ services:
       timeout: 3s
       retries: 20
   parser:
-    build: ./ai-service
-    command: ["python", "-m", "uvicorn", "parser_api:app", "--uds", "/run/knowledge-parser/parser.sock", "--limit-concurrency", "8", "--no-access-log"]
+    cpus: 2.0
+    init: true
+    build:
+      context: ./ai-service
+      target: parser
+    user: "12001:12001"
+    group_add: ["12003"]
     environment:
       OCR_PDFTOPPM: /usr/bin/pdftoppm
       OCR_TESSERACT: /usr/bin/tesseract
@@ -23,7 +36,7 @@ services:
     network_mode: none
     read_only: true
     tmpfs:
-      - /tmp:size=96m
+      - /tmp:rw,noexec,nosuid,nodev,size=96m,mode=0700,uid=12001,gid=12001
     pids_limit: 80
     mem_limit: 1g
     cap_drop:
@@ -31,17 +44,27 @@ services:
     security_opt:
       - no-new-privileges:true
     volumes:
-      - parser-socket:/run/knowledge-parser
+      - parser-ipc:/run/knowledge-parser
     healthcheck:
-      test: ["CMD", "python", "-c", "import httpx; c=httpx.Client(transport=httpx.HTTPTransport(uds='/run/knowledge-parser/parser.sock')); c.get('http://parser/health', timeout=2).raise_for_status()"]
+      test: ["CMD", "python", "-c", "from parser_socket import probe; probe()"]
       interval: 5s
       timeout: 4s
       retries: 15
   ai:
-    build: ./ai-service
+    build:
+      context: ./ai-service
+      target: ai
+    user: "12002:12002"
+    group_add: ["12003"]
     environment:
+      <<: *provider-qualification
+      RELEASE_REVISION: ${RELEASE_REVISION:-}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Set AI_SERVICE_TOKEN in .env}
       AI_MODE: ${AI_MODE:-local}
+      APP_ENV: ${APP_ENV:-production}
+      DOCUMENT_SCREENING_MODE: ${DOCUMENT_SCREENING_MODE:-required}
+      DOCUMENT_RECEIPT_MAX_AGE_SECONDS: ${DOCUMENT_RECEIPT_MAX_AGE_SECONDS:-604800}
+      DOCUMENT_SIGNATURE_MAX_AGE_SECONDS: ${DOCUMENT_SIGNATURE_MAX_AGE_SECONDS:-86400}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
@@ -51,7 +74,10 @@ services:
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
       GEMINI_MODELS: ${GEMINI_MODELS:-}
       AI_GENERATION_PROVIDER: ${AI_GENERATION_PROVIDER:-openai}
+      AI_PROVIDER_DAILY_MICRO_USD: ${AI_PROVIDER_DAILY_MICRO_USD:-}
+      AI_PROVIDER_RATES: ${AI_PROVIDER_RATES:-}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      AI_INDEX_DSN: ${AI_INDEX_DSN:-}
       RAG_CORRECTIVE_ENABLED: ${RAG_CORRECTIVE_ENABLED:-false}
       RAG_CORRECTIVE_MAX_ROWS: ${RAG_CORRECTIVE_MAX_ROWS:-1000}
       RAG_CORRECTIVE_BUDGET_MS: ${RAG_CORRECTIVE_BUDGET_MS:-100}
@@ -72,20 +98,27 @@ services:
       - no-new-privileges:true
     volumes:
       - index:/app/data
-      - parser-socket:/run/knowledge-parser:ro
+      - parser-ipc:/run/knowledge-parser:ro
     depends_on:
       parser:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; request = urllib.request.Request('http://127.0.0.1:8001/ready', headers={'X-Service-Token': os.environ['AI_SERVICE_TOKEN']}); urllib.request.urlopen(request, timeout=3).close()"]
+      test: ["CMD", "python", "readiness_probe.py"]
       interval: 5s
       timeout: 4s
       retries: 15
   api:
     build: ./backend
     environment: &api-env
+      <<: *provider-qualification
+      RELEASE_REVISION: ${RELEASE_REVISION:-}
       APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
-      APP_ENV: production
+      APP_ENV: ${APP_ENV:-production}
+      AI_MODE: ${AI_MODE:-local}
+      DOCUMENT_SCREENING_MODE: ${DOCUMENT_SCREENING_MODE:-required}
+      DOCUMENT_RECEIPT_MAX_AGE_SECONDS: ${DOCUMENT_RECEIPT_MAX_AGE_SECONDS:-604800}
+      DOCUMENT_SIGNATURE_MAX_AGE_SECONDS: ${DOCUMENT_SIGNATURE_MAX_AGE_SECONDS:-86400}
+      REQUIRE_MALWARE_SCAN: ${REQUIRE_MALWARE_SCAN:-false}
       APP_DEBUG: "false"
       APP_URL: http://localhost:3000
       LOG_CHANNEL: stderr
@@ -131,7 +164,10 @@ services:
         condition: service_healthy
     command: ["php", "artisan", "schedule:work", "--no-interaction"]
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        RELEASE_REVISION: ${RELEASE_REVISION:-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
@@ -141,4 +177,9 @@ volumes:
   database:
   uploads:
   index:
-  parser-socket:
+  parser-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=64,uid=12001,gid=12003,mode=0750,noexec,nosuid,nodev"

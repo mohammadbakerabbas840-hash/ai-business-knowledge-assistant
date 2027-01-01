@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'release_revision' => env('RELEASE_REVISION') ?: env('RENDER_GIT_COMMIT'),
 
     /*
     |--------------------------------------------------------------------------

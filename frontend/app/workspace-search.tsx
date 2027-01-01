@@ -72,8 +72,14 @@ export function WorkspaceSearch({ results, submitted, recent, busy, bases, seman
       <label>{t("Uploaded to")}{' '}<input type="date" name="to" defaultValue={submitted?.to} /></label>
       <button disabled={busy || query.trim().length < 2}>{t("Search")}</button>
     </form>
-    {busy && <p role="status">{t("Searching authorized content…")}</p>}
-    {results && !matches.length && !results.passages.length && <p role="status">{t("No matching items in this workspace.")}</p>}
+    <div role="status">
+      {busy ? <p>{t("Searching authorized content…")}</p> : results && (
+        !matches.length && !results.passages.length ? <p>{t("No matching items in this workspace.")}</p>
+          : <span className="visuallyHidden">{t("Search results displayed")} {number.format(
+            matches.reduce((total, group) => total + group.items.length, results.passages.length)
+          )}</span>
+      )}
+    </div>
     {results && submitted && results.passages.length > 0 && <section>
       <h3>{t("Matching passages")}</h3>
       <ul className="workspaceSearchResults">{results.passages.map(passage => <li key={passage.document_id + ':' + passage.position}>

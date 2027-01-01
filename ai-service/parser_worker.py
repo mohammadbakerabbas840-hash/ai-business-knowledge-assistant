@@ -7,17 +7,36 @@ import sys
 def apply_limits() -> None:
     if os.name == "posix":
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (25, 25))
-        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024, 32 * 1024 * 1024))
+        # Hard ceilings inherited by Poppler and Tesseract. Never relax an
+        # administrator's tighter soft or hard limits.
+        for kind, ceiling in (
+            (resource.RLIMIT_CPU, 25),
+            (resource.RLIMIT_AS, 320 * 1024**2),
+            (resource.RLIMIT_FSIZE, 16 * 1024**2),
+            (resource.RLIMIT_NOFILE, 64),
+            (resource.RLIMIT_CORE, 0),
+        ):
+            soft, hard = resource.getrlimit(kind)
+            cap = min([ceiling] + [v for v in (soft, hard) if v != resource.RLIM_INFINITY])
+            resource.setrlimit(kind, (cap, cap))
 
 
 def main() -> None:
     apply_limits()
     from documents import DocumentError, chunk, extract
 
+    analytics = sys.argv[2:] == ["--analytics"]
+    if analytics:
+        from spreadsheet_analytics import analyze
+        import spreadsheet_pdf  # Preload trusted app code before filesystem restrictions.
+    if sys.platform == "linux":
+        try:
+            from parser_sandbox import confine
+            confine(sys.argv[1] == ".pdf" and not analytics)
+        except Exception:
+            sys.exit(78)  # supervisor permanently closes admission
+
     try:
-        analytics = sys.argv[2:] == ["--analytics"]
         if analytics:
             options = sys.stdin.buffer.readline(2502)
             if len(options) > 2501 or not options.endswith(b"\n"):
@@ -27,8 +46,6 @@ def main() -> None:
         if len(data) > 10 * 1024 * 1024:
             raise DocumentError("Maximum document size is 10 MB")
         if analytics:
-            from spreadsheet_analytics import analyze
-
             result = {"analytics": analyze(sys.argv[1], data, options)}
         else:
             result = {"chunks": chunk(extract("upload" + sys.argv[1], data))}

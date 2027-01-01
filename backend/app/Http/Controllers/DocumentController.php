@@ -6,6 +6,9 @@ use App\Jobs\IndexDocument;
 use App\Models\Document;
 use App\Models\Organization;
 use App\Services\AiService;
+use App\Services\DocumentStorage;
+use App\Services\DocumentStorageException;
+use App\Services\ProviderQualification;
 use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Database\Eloquent\Collection;
@@ -14,15 +17,18 @@ use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Laravel\Sanctum\PersonalAccessToken;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
 class DocumentController extends Controller
 {
-    public function __construct(private readonly WorkspaceNotifications $notifications) {}
+    public function __construct(private readonly WorkspaceNotifications $notifications, private readonly DocumentStorage $storage) {}
 
     public function index(Request $request)
     {
@@ -34,7 +40,12 @@ class DocumentController extends Controller
             $documents->where('knowledge_base_id', $base->id);
         }
 
-        return $documents->latest('id')->paginate(20);
+        $page = $documents->latest('id')->paginate(20);
+        if ($request->boolean('verify_index')) {
+            $this->verifyIndexes($workspace, $page->getCollection());
+        }
+
+        return $page;
     }
 
     public function store(Request $request): JsonResponse
@@ -45,10 +56,12 @@ class DocumentController extends Controller
             'file' => ['required', 'file', 'max:10240', 'mimes:pdf,docx,csv,txt,xlsx,pptx,md,markdown', 'extensions:pdf,docx,csv,txt,xlsx,pptx,md,markdown'],
             'restricted' => ['sometimes', 'boolean'],
             'supersedes_id' => ['sometimes', 'required', 'integer', 'min:1'],
+            'recover_id' => ['sometimes', 'required', 'integer', 'min:1', 'prohibits:supersedes_id,restricted,knowledge_base_id,folder,tags,expires_on'],
             'knowledge_base_id' => ['sometimes', 'required', 'integer', 'min:1'],
             ...$this->metadataRules(),
         ]);
-        unset($metadata['file'], $metadata['restricted'], $metadata['supersedes_id']);
+        unset($metadata['file'], $metadata['restricted'], $metadata['supersedes_id'], $metadata['recover_id']);
+        $recovery = $request->integer('recover_id') ?: null;
         $predecessor = $request->integer('supersedes_id') ?: null;
         if ($predecessor !== null) {
             abort_if($request->has('restricted'), 422, 'Revisions inherit the current version’s access policy.');
@@ -64,25 +77,30 @@ class DocumentController extends Controller
         $owner = $workspace->indexOwner();
         abort_unless($digest, 503, 'The document could not be read.');
 
-        return Cache::lock("knowledge-upload:$owner:$digest", 60)->get(function () use ($digest, $file, $name, $owner, $workspace, $restricted, $predecessor, $metadata) {
+        return Cache::lock("knowledge-upload:$owner:$digest", 60)->get(function () use ($digest, $file, $name, $owner, $workspace, $restricted, $predecessor, $metadata, $recovery) {
             $workspace->authorize(write: true);
             if (isset($metadata['knowledge_base_id'])) {
                 $workspace->knowledgeBases()->findOrFail($metadata['knowledge_base_id']);
             }
-            $existing = $workspace->documents()->where('sha256', $digest)->first();
+            $existing = $recovery !== null ? $workspace->documents()->findOrFail($recovery) : $workspace->documents()->where('sha256', $digest)->first();
             if ($existing) {
+                abort_if($recovery !== null && $existing->sha256 !== $digest, 422, 'Choose an identical copy of the original document.');
                 abort_if($predecessor !== null, 409, 'The same file already exists in this workspace.');
                 abort_if(isset($metadata['knowledge_base_id']) && $existing->knowledge_base_id !== (int) $metadata['knowledge_base_id'],
                     409, 'The same file already exists in another knowledge base.');
                 abort_if($existing->status === 'deleting', 409, 'Wait until the previous copy is deleted.');
                 abort_if($restricted && ! $existing->restricted, 409, 'An identical document is already shared. Change its access in the library.');
 
-                return response()->json($existing);
+                if ($this->storage->exists($existing)) {
+                    return response()->json($existing);
+                }
+
+                return $this->recoverUpload($workspace, $existing, $file, $owner, $digest);
             }
-            $path = $file->store('documents/'.$owner, 'local');
-            abort_unless($path, 503, 'The document could not be stored.');
+            $disk = $this->storage->configuredDisk();
+            $path = $this->storage->store($file, $owner, $disk);
             try {
-                $document = DB::transaction(function () use ($name, $workspace, $path, $digest, $restricted, $predecessor, $metadata) {
+                $document = DB::transaction(function () use ($name, $workspace, $path, $disk, $digest, $restricted, $predecessor, $metadata) {
                     $workspace->authorize(write: true, lock: true);
                     $previous = $predecessor === null ? null : $workspace->documents()->findOrFail($predecessor);
                     $series = null;
@@ -96,9 +114,7 @@ class DocumentController extends Controller
                         abort_if($family->contains(fn (Document $item) => $item->id !== $previous->id && $item->superseded_at === null),
                             409, 'A revision is already pending. Retry or delete it before uploading another.');
                         if ($previous->sha256 === null) {
-                            abort_unless(Storage::disk('local')->exists($previous->path), 409, 'The original file is unavailable.');
-                            $originalDigest = hash_file('sha256', Storage::disk('local')->path($previous->path));
-                            abort_unless($originalDigest, 503, 'The original file could not be read.');
+                            $originalDigest = $this->storage->digest($previous);
                             abort_if($originalDigest === $digest, 409, 'The revision matches the current file.');
                         }
                         $series = $previous->version_series ?? (string) Str::uuid();
@@ -123,8 +139,10 @@ class DocumentController extends Controller
                         'organization_id' => $workspace->organizationId,
                         'name' => $name,
                         'path' => $path,
+                        'storage_disk' => $disk,
                         'sha256' => $digest,
                         'status' => 'pending',
+                        'screening_state' => 'pending',
                         'restricted' => $restricted,
                         'version_series' => $series,
                         'version_number' => $version,
@@ -146,12 +164,12 @@ class DocumentController extends Controller
                         DB::table('organizations')->where('id', $workspace->organizationId)->update(['restricted_history' => true]);
                     }
                     $this->notifications->document($document, 'document_uploaded');
-                    IndexDocument::dispatch($document->id);
+                    IndexDocument::dispatch($document->id, 0, $workspace->userId)->afterCommit();
 
                     return $document;
                 });
             } catch (Throwable $error) {
-                Storage::disk('local')->delete($path);
+                $this->discardUnreferencedUpload($disk, $path);
                 throw $error;
             }
 
@@ -159,9 +177,143 @@ class DocumentController extends Controller
         }) ?: abort(409, 'An identical upload is being processed.');
     }
 
+    private function recoverUpload(Workspace $workspace, Document $existing, UploadedFile $file, string $owner, string $digest): JsonResponse
+    {
+        return Cache::lock('document-edit:'.$existing->id, 60)->get(function () use ($workspace, $existing, $file, $owner, $digest) {
+            $existing = $workspace->documents()->findOrFail($existing->id);
+            if ($this->storage->exists($existing)) {
+                return response()->json($existing);
+            }
+            abort_if($existing->screening_state === 'infected', 409, __('This document was rejected by malware screening.'));
+            $disk = $this->storage->configuredDisk();
+            $path = $this->storage->store($file, $owner, $disk);
+            try {
+                $document = DB::transaction(function () use ($workspace, $existing, $digest, $disk, $path) {
+                    $workspace->authorize(write: true, lock: true);
+                    $document = $workspace->documents()->lockForUpdate()->findOrFail($existing->id);
+                    abort_unless($document->sha256 === $digest && $document->path === $existing->path
+                        && $document->storage_disk === $existing->storage_disk && in_array($document->status, ['failed', 'ready'], true), 409,
+                        'The document changed. Refresh and try again.');
+                    abort_if($document->screening_state === 'infected', 409, __('This document was rejected by malware screening.'));
+                    if ($document->status === 'ready' && $document->superseded_at === null) {
+                        $this->ensureNoOpenRevision($document, $document->lockFamily());
+                    }
+                    $document->update([...Document::resetScreening(), 'path' => $path, 'storage_disk' => $disk, 'status' => 'pending', 'error' => null,
+                        'index_started_at' => null, 'index_generation' => $document->index_generation + 1]);
+                    IndexDocument::dispatch($document->id, $document->index_generation, $workspace->userId)->afterCommit();
+
+                    return $document;
+                });
+            } catch (Throwable $error) {
+                $this->discardUnreferencedUpload($disk, $path);
+                throw $error;
+            }
+
+            return response()->json($document, 202);
+        }) ?: abort(409, 'This document is being updated.');
+    }
+
+    private function discardUnreferencedUpload(string $disk, string $path): void
+    {
+        try {
+            if (! Document::where('path', $path)->exists()) {
+                $this->storage->delete($disk, $path);
+            }
+        } catch (Throwable) {
+            Log::warning('knowledge.unreferenced_upload_cleanup_failed', ['disk' => $disk]);
+        }
+    }
+
     public function show(Request $request, int $document): Document
     {
-        return Workspace::from($request)->documents()->findOrFail($document);
+        $workspace = Workspace::from($request);
+        $record = $workspace->documents()->findOrFail($document);
+        if ($request->boolean('verify_index')) {
+            $this->verifyIndexes($workspace, new Collection([$record]));
+        }
+
+        return $record;
+    }
+
+    private function verifyIndexes(Workspace $workspace, Collection $documents): void
+    {
+        $ready = $documents->where('status', 'ready');
+        if (Document::requiresScreening() && $ready->isNotEmpty()) {
+            $eligible = $workspace->documents()->whereKey($ready->modelKeys())->screened()->pluck('id')->flip();
+            foreach ($ready as $document) {
+                if (! $eligible->has($document->id)) {
+                    $document->setAttribute('index_compatibility', 'reindex_required');
+                }
+            }
+            $ready = $ready->filter(fn (Document $document): bool => $eligible->has($document->id));
+        }
+        if ($ready->isEmpty()) {
+            return;
+        }
+
+        try {
+            $indexes = app(AiService::class)->indexStatus($workspace->indexOwner(), array_map('strval', $ready->modelKeys()));
+        } catch (ConnectionException|RequestException|\RuntimeException) {
+            $indexes = null;
+        }
+
+        $workspace->authorize();
+        abort_unless($workspace->documents()->whereKey($ready->modelKeys())->count() === $ready->count(), 404);
+        foreach ($ready as $document) {
+            $index = $indexes[$document->id] ?? null;
+            $document->setAttribute('index_compatibility', $indexes === null ? 'unknown'
+                : (($index['generation'] ?? null) === (int) $document->index_generation && ($index['chunks'] ?? 0) > 0
+                    ? 'compatible' : 'reindex_required'));
+        }
+    }
+
+    public function download(Request $request, int $document, AiService $ai): StreamedResponse
+    {
+        $workspace = Workspace::from($request);
+        $selected = $workspace->documents()->whereKey($document)->where('status', '!=', 'deleting');
+        $record = (clone $selected)->firstOrFail();
+        abort_unless((clone $selected)->screened()->exists(), 409, __('This original is quarantined pending malware screening.'));
+        $credential = $request->bearerToken() === null ? null : $request->user()->currentAccessToken();
+        $authorizeDownload = static function () use ($credential): void {
+            if ($credential instanceof PersonalAccessToken) {
+                $active = $credential->fresh();
+                abort_if($active === null || $active->expires_at?->isPast(), 401);
+            }
+        };
+        $file = $this->storage->verifiedRead($record);
+        try {
+            $authorizeDownload();
+            $current = $selected->screened()->firstOrFail();
+            abort_unless($current->index_generation === $record->index_generation && $current->path === $record->path && $current->storage_disk === $record->storage_disk
+                && $current->sha256 === $record->sha256, 409);
+
+            if (Document::requiresScreening()) {
+                try {
+                    $index = $ai->indexStatus($workspace->indexOwner(), [(string) $document]);
+                } catch (ConnectionException|RequestException|\RuntimeException) {
+                    abort(503);
+                }
+                abort_unless(($index[$document]['generation'] ?? null) === $current->index_generation, 409,
+                    __('This original is quarantined pending malware screening.'));
+                abort_unless((clone $selected)->where('index_generation', $current->index_generation)
+                    ->where('sha256', $current->sha256)->exists(), 409);
+            }
+
+            $authorizeDownload();
+            $workspace->authorize();
+
+            return response()->streamDownload(function () use ($file): void {
+                try {
+                    fpassthru($file);
+                } finally {
+                    fclose($file);
+                }
+            }, $record->name, ['Content-Type' => 'application/octet-stream', 'Cache-Control' => 'private, no-store',
+                'X-Content-Type-Options' => 'nosniff']);
+        } catch (Throwable $error) {
+            fclose($file);
+            throw $error;
+        }
     }
 
     public function preview(Request $request, int $document, AiService $ai): JsonResponse
@@ -172,7 +324,7 @@ class DocumentController extends Controller
             'location' => ['sometimes', 'string', 'max:255'],
             'excerpt' => ['sometimes', 'string', 'max:4096'],
         ]), fn ($value) => $value !== null);
-        $selected = $workspace->documents()->whereKey($document)->where('status', 'ready');
+        $selected = $workspace->documents()->whereKey($document)->where('status', 'ready')->screened();
         $before = (clone $selected)->firstOrFail(['id', 'index_generation']);
         try {
             $preview = $ai->preview($workspace->indexOwner(), $document, $options);
@@ -218,6 +370,9 @@ class DocumentController extends Controller
         try {
             $analysis = $ai->analyzeSpreadsheet($source, $options);
         } catch (RequestException $error) {
+            if ($error->response->status() === 422 && $error->response->header('X-Index-Error') === 'malware_detected') {
+                abort(422, __('This document was rejected by malware screening.'));
+            }
             $detail = $error->response->json('detail');
             abort_if($error->response->status() === 422, 422,
                 is_string($detail) && mb_strlen($detail) <= 250 ? __($detail) : __('The spreadsheet could not be analyzed.'));
@@ -225,7 +380,7 @@ class DocumentController extends Controller
         } catch (ConnectionException) {
             abort(503);
         }
-        DB::transaction(function () use ($workspace, $selected, $source) {
+        DB::transaction(function () use ($workspace, $selected, $source, $ai) {
             if ($workspace->organizationId !== null) {
                 Organization::whereKey($workspace->organizationId)->lockForUpdate()->firstOrFail(['id']);
             }
@@ -235,6 +390,7 @@ class DocumentController extends Controller
             }
             $current = $selected->lockForUpdate()->firstOrFail(['id', 'index_generation']);
             abort_unless($current->index_generation === $source->index_generation, 409, __('The spreadsheet changed. Open it again.'));
+            $ai->verifyScreenedIndex($workspace, [$source->id]);
         }, attempts: 3);
         if ($pdf) {
             $encoded = $analysis['pdf_base64'] ?? null;
@@ -286,18 +442,20 @@ class DocumentController extends Controller
         return response()->json($updated);
     }
 
-    public function publish(Request $request, int $document): JsonResponse
+    public function publish(Request $request, int $document, AiService $ai): JsonResponse
     {
         $workspace = Workspace::from($request);
-        $published = DB::transaction(function () use ($workspace, $document) {
+        $published = DB::transaction(function () use ($workspace, $document, $ai) {
             $workspace->authorize(write: true, lock: true);
             $family = $workspace->documents()->findOrFail($document)->lockFamily();
             $record = $family->find($document);
             abort_unless($record, 404);
+            abort_unless($workspace->documents()->whereKey($record->id)->screened()->exists(), 409, __('This original is quarantined pending malware screening.'));
             abort_unless($record->status === 'ready' && $record->publication_state === 'draft' && $record->superseded_at === null,
                 409, 'Only a ready draft can be published.');
             abort_if($record->expires_on !== null && $record->expires_on->toDateString() < now()->toDateString(),
                 409, 'Set a current expiration date before publishing.');
+            $ai->verifyScreenedIndex($workspace, [$record->id]);
             try {
                 $record->archivePredecessor($family);
             } catch (\RuntimeException) {
@@ -412,25 +570,41 @@ class DocumentController extends Controller
         return response()->noContent();
     }
 
-    public function retry(Request $request, int $document)
+    public function retry(Request $request, int $document, ProviderQualification $qualification, AiService $ai)
     {
         $workspace = Workspace::from($request);
         $workspace->documents()->findOrFail($document);
         $workspace->authorize(write: true);
+        $qualification->authorizeReindex($workspace, $document);
 
-        return Cache::lock('document-edit:'.$document, 60)->get(function () use ($workspace, $document) {
-            return DB::transaction(function () use ($workspace, $document) {
+        return Cache::lock('document-edit:'.$document, 60)->get(function () use ($workspace, $document, $qualification, $ai) {
+            if ($qualification->enabled()) {
+                $policy = $ai->providerPolicy($workspace->indexOwner(), $workspace->userId, [$document]);
+                abort_unless(isset($policy['X-Qualification-Scope']), 403);
+                $status = $ai->qualificationStatus();
+                abort_unless(($status['mode'] ?? null) === 'provider' && ($status['reindex_used'] ?? null) === false, 409);
+            }
+
+            return DB::transaction(function () use ($workspace, $document, $qualification) {
                 $workspace->authorize(write: true, lock: true);
                 $family = $workspace->documents()->findOrFail($document)->lockFamily();
                 $owned = $family->find($document);
                 abort_unless($owned, 404);
+                $qualification->authorizeReindex($workspace, $document);
+                abort_if($owned->screening_state === 'infected', 409, __('This document was rejected by malware screening.'));
                 abort_unless(in_array($owned->status, ['ready', 'failed'], true), 409, 'Wait for indexing to finish.');
+                if (! $this->storage->exists($owned)) {
+                    $error = new DocumentStorageException('original_missing');
+                    $owned->update(['status' => 'failed', 'error' => $error->getMessage(), 'index_started_at' => null]);
+
+                    return response()->json(['message' => $error->getMessage()], 409);
+                }
                 if ($owned->status === 'ready' && $owned->superseded_at === null) {
                     $this->ensureNoOpenRevision($owned, $family);
                 }
-                $owned->update(['status' => 'pending', 'error' => null, 'index_started_at' => null,
+                $owned->update([...Document::resetScreening(), 'status' => 'pending', 'error' => null, 'index_started_at' => null,
                     'index_generation' => $owned->index_generation + 1]);
-                IndexDocument::dispatch($owned->id, $owned->index_generation);
+                IndexDocument::dispatch($owned->id, $owned->index_generation, $workspace->userId, $qualification->enabled())->afterCommit();
 
                 return response()->json($owned->fresh(), 202);
             });
@@ -464,7 +638,7 @@ class DocumentController extends Controller
                 return response()->json(['message' => 'Could not remove the index. Try deleting the document again.'], 503);
             }
 
-            abort_unless(Storage::disk('local')->delete($owned->path), 503, 'Could not remove the file. Try again.');
+            $this->storage->delete($this->storage->diskFor($owned), $owned->path);
             $owned->delete();
 
             return response()->noContent();

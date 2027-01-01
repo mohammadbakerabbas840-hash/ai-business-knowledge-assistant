@@ -74,7 +74,11 @@ export function WorkspaceReviews({ subject, request, onDiscuss, initialId }: {
     const element = dialog.current;
     if (editing || detail) {
       if (element && !element.open) element.showModal();
-    } else if (element?.open) element.close();
+    } else if (element?.open) {
+      element.close();
+      // A request opened from another view has lost its original trigger.
+      if (document.activeElement === document.body) document.getElementById('workspace-heading')?.focus();
+    }
   }, [editing, detail]);
 
   async function run(action: () => Promise<void>) {
@@ -209,7 +213,7 @@ export function WorkspaceReviews({ subject, request, onDiscuss, initialId }: {
           </div>
         </>}
         <h3>{t("Review history")}</h3>
-        <ol>{detail.events.map(event => <li key={event.id}>
+        <ol className="reviewTimeline">{detail.events.map(event => <li key={event.id}>
           {statusLabel(event.action)} · <time>{dateLabel(event.created_at)}</time>
           {event.reviewer_id && ' · ' + t('Reviewer #') + ' ' + number.format(event.reviewer_id)}
           {event.deadline && ' · ' + t('Due') + ' ' + dateLabel(event.deadline)}

@@ -11,6 +11,7 @@ use App\Http\Controllers\FeedbackController;
 use App\Http\Controllers\KnowledgeBaseController;
 use App\Http\Controllers\OrganizationController;
 use App\Http\Controllers\ReadinessController;
+use App\Http\Controllers\ReleaseController;
 use App\Http\Controllers\ReportController;
 use App\Http\Controllers\WorkspaceInvitationController;
 use App\Http\Controllers\WorkspaceReviewController;
@@ -23,6 +24,7 @@ Route::middleware('throttle:6,1')->group(function () {
     Route::post('/login', [AuthController::class, 'login']);
 });
 Route::get('/readiness', ReadinessController::class)->middleware('throttle:30,1,readiness:');
+Route::get('/release', ReleaseController::class)->middleware('throttle:30,1,release:');
 
 Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
     Route::pattern('document', '[1-9][0-9]{0,17}');
@@ -39,6 +41,7 @@ Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
     Route::pattern('organization', '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}');
     Route::get('/user', fn (Request $request) => $request->user());
     Route::patch('/user/locale', [AuthController::class, 'updateLocale']);
+    Route::put('/user/provider-policy', [AuthController::class, 'updateProviderPolicy']);
     Route::post('/search', WorkspaceSearchController::class)->middleware('throttle:15,1,workspace-search:');
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/organizations', [OrganizationController::class, 'index']);
@@ -58,6 +61,7 @@ Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function () {
     Route::post('/documents', [DocumentController::class, 'store'])->middleware('throttle:10,1,uploads:');
     Route::post('/document-comparisons', [DocumentComparisonController::class, 'store'])->middleware('throttle:10,1,comparisons:');
     Route::get('/documents/{document}', [DocumentController::class, 'show']);
+    Route::get('/documents/{document}/download', [DocumentController::class, 'download'])->middleware('throttle:20,1,downloads:');
     Route::get('/reviews', [WorkspaceReviewController::class, 'index']);
     Route::post('/reviews', [WorkspaceReviewController::class, 'store']);
     Route::get('/reviews/{review}', [WorkspaceReviewController::class, 'show']);

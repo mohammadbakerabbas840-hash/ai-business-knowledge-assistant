@@ -51,6 +51,19 @@ class AuthController extends Controller
         return response()->json($data)->header('Cache-Control', 'private, no-store');
     }
 
+    public function updateProviderPolicy(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'allows_provider_processing' => ['required', 'boolean'],
+            'provider_daily_budget_microusd' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:1000000000'],
+        ]);
+        $user = $request->user();
+        $user->forceFill($data)->save();
+
+        return response()->json($user->only(['allows_provider_processing', 'provider_daily_budget_microusd']))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function logout(Request $request)
     {
         $request->user()->currentAccessToken()->delete();

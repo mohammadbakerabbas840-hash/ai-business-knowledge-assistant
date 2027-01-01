@@ -11,7 +11,7 @@ import main
 def index(generation, content):
     data = content.encode()
     return main.index_document("1", "2", generation, "policy.txt", data, hashlib.sha256(data).hexdigest(),
-                               f"test-generation-{generation}", time.monotonic())
+                               f'["test", "{generation}"]', time.monotonic())
 
 
 def blocked_worker(channel):
@@ -31,7 +31,7 @@ def blocked_worker(channel):
         channel.close()
 
 
-@pytest.mark.parametrize("change", ["expire", "terminate", "replace", "delete"])
+@pytest.mark.parametrize("change", ["expire", "terminate", "replace", "delete", "revoke"])
 def test_index_claim_is_fenced_across_separate_processes(monkeypatch, tmp_path, change):
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("AI_MODE", "local")
@@ -48,7 +48,8 @@ def test_index_claim_is_fenced_across_separate_processes(monkeypatch, tmp_path, 
             index(1, "Should not be parsed")
         db = main.database()
         try:
-            assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
+            assert [row[0] for row in db.execute("SELECT content FROM chunks")] == ["Previous policy"]
+            assert db.execute(f"SELECT COUNT(*) FROM chunks WHERE {main.published_chunk()}").fetchone()[0] == 0
             if change == "terminate":
                 worker.terminate()
                 worker.join(10)
@@ -57,6 +58,12 @@ def test_index_claim_is_fenced_across_separate_processes(monkeypatch, tmp_path, 
                 with db:
                     db.execute("UPDATE index_leases SET expires_at=unixepoch()-1")
                 assert index(1, "Recovered policy") == {"chunks": 1}
+            elif change == "revoke":
+                digest = hashlib.sha256(b"Old synthetic policy").hexdigest()
+                main.revoke_screening("1", "2", digest, 1, 0)
+                assert db.execute("SELECT COUNT(*) FROM index_leases").fetchone()[0] == 0
+                with pytest.raises(HTTPException, match="screening was revoked"):
+                    index(2, "Old synthetic policy")
             elif change == "replace":
                 assert index(2, "Replacement policy") == {"chunks": 1}
             else:
@@ -68,7 +75,7 @@ def test_index_claim_is_fenced_across_separate_processes(monkeypatch, tmp_path, 
                 assert parent.poll(15) and parent.recv() == 409
                 worker.join(10)
                 assert worker.exitcode == 0
-            expected = {"expire": "Recovered policy", "terminate": "Recovered policy", "replace": "Replacement policy"}
+            expected = {"revoke": "Previous policy", "expire": "Recovered policy", "terminate": "Recovered policy", "replace": "Replacement policy"}
             contents = [row[0] for row in db.execute("SELECT content FROM chunks")]
             assert contents == ([expected[change]] if change in expected else [])
             assert db.execute("SELECT COUNT(*) FROM index_leases").fetchone()[0] == 0

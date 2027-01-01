@@ -77,13 +77,35 @@ final readonly class Workspace
             : $query->whereExists($this->membership()->selectRaw('1'));
     }
 
+    private function screenedDependency(string $table, bool $ready = false): \Illuminate\Database\Query\Builder
+    {
+        $source = $this->documents()->screened()->whereColumn('documents.id', $table.'.document_id');
+        if (Document::requiresScreening()) {
+            $source->whereColumn('documents.sha256', $table.'.source_sha256')
+                ->whereColumn('documents.version_number', $table.'.source_version');
+        }
+        if ($ready) {
+            $source->where('status', 'ready');
+        }
+
+        return $source->selectRaw('1')->toBase();
+    }
+
     public function conversations(): Builder
     {
         $query = Conversation::where('user_id', $this->userId)->where('organization_id', $this->organizationId);
-        if ($this->organizationId === null) {
-            return $query;
+        $visibleDocuments = $this->screenedDependency('conversation_documents');
+        if (Document::requiresScreening()) {
+            $query->where('tracks_access', true);
         }
-        $visibleDocuments = $this->documents()->select('documents.id')->toBase();
+        if ($this->organizationId === null) {
+            if (! Document::requiresScreening()) {
+                return $query;
+            }
+
+            return $query->whereNotExists(DB::table('conversation_documents')->selectRaw('1')
+                ->whereColumn('conversation_id', 'conversations.id')->whereNotExists($visibleDocuments));
+        }
 
         return $query
             ->whereExists($this->membership()->selectRaw('1'))
@@ -92,13 +114,13 @@ final readonly class Workspace
                 ->orWhereExists(DB::table('organizations')->selectRaw('1')
                     ->where('id', $this->organizationId)->where('restricted_history', false)))
             ->whereNotExists(DB::table('conversation_documents')->selectRaw('1')
-                ->whereColumn('conversation_id', 'conversations.id')->whereNotIn('document_id', $visibleDocuments));
+                ->whereColumn('conversation_id', 'conversations.id')->whereNotExists($visibleDocuments));
     }
 
     public function sharedConversations(): Builder
     {
         abort_if($this->organizationId === null, 404);
-        $visible = $this->documents()->where('status', 'ready')->select('documents.id')->toBase();
+        $visible = $this->screenedDependency('conversation_documents', ready: true);
 
         return Conversation::query()->where('conversations.organization_id', $this->organizationId)
             ->where('tracks_access', true)
@@ -108,7 +130,7 @@ final readonly class Workspace
             ->join('conversation_shares', 'conversation_shares.conversation_id', '=', 'conversations.id')
             ->where('conversation_shares.user_id', $this->userId)
             ->whereNotExists(DB::table('conversation_documents')->selectRaw('1')
-                ->whereColumn('conversation_id', 'conversations.id')->whereNotIn('document_id', $visible));
+                ->whereColumn('conversation_id', 'conversations.id')->whereNotExists($visible));
     }
 
     public function canDiscussConversation(Conversation $thread): bool
@@ -172,10 +194,12 @@ final readonly class Workspace
 
     public function reports(): Builder
     {
+        $sources = DB::table('business_report_documents')->selectRaw('1')
+            ->whereColumn('business_report_id', 'business_reports.id');
+
         return BusinessReport::where('user_id', $this->userId)->where('organization_id', $this->organizationId)
-            ->whereNotExists(DB::table('business_report_documents')->selectRaw('1')
-                ->whereColumn('business_report_id', 'business_reports.id')
-                ->whereNotIn('document_id', $this->documents()->select('documents.id')->toBase()));
+            ->when(Document::requiresScreening(), fn (Builder $query) => $query->whereExists(clone $sources))
+            ->whereNotExists($sources->whereNotExists($this->screenedDependency('business_report_documents')));
     }
 
     public static function indexNamespace(int $userId, ?string $organizationId): string

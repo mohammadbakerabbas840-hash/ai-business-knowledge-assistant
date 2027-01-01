@@ -19,6 +19,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils.exceptions import InvalidFileException
 
 from documents import DocumentError, validate_archive
+from parser_limits import ExportBuffer
 
 
 NUMBER = re.compile(r"[+-]?(?:\d{1,16}|\d{1,3}(?:,\d{3}){1,4})(?:\.\d{1,8})?")
@@ -221,7 +222,7 @@ def export_xlsx(result, source, question):
         chart.add_data(Reference(table, min_col=6, min_row=1, max_row=table.max_row), titles_from_data=True)
         chart.set_categories(Reference(table, min_col=1, min_row=2, max_row=table.max_row))
         table.add_chart(chart, "H2")
-    buffer = io.BytesIO()
+    buffer = ExportBuffer()
     workbook.save(buffer)
     return b64encode(buffer.getvalue()).decode("ascii")
 

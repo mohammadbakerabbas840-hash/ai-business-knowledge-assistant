@@ -2,7 +2,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 from html import escape
-from io import BytesIO
+from parser_limits import ExportBuffer
 from itertools import groupby
 import os
 from pathlib import Path
@@ -106,7 +106,7 @@ def build_pdf(result, source, workspace, question, *, locale="en"):
     report = result["analysis"]
     items = report["results"]
     sheets = ", ".join(report.get("compared_sheets", [result["sheet"]]))
-    output = BytesIO()
+    output = ExportBuffer()
     doc = SimpleDocTemplate(output, title="Spreadsheet analytics report", leftMargin=43, rightMargin=43, topMargin=42, bottomMargin=48)
     doc.title = label("Spreadsheet analytics report")
     method = ARABIC_METHODS.get(report["operation"], "أُجري الحساب على صفوف المصدر المبينة أدناه.") if arabic else report["methodology"]

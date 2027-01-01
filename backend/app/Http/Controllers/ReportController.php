@@ -33,9 +33,13 @@ class ReportController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
-    public function show(Request $request, int $report): JsonResponse
+    public function show(Request $request, int $report, AiService $ai): JsonResponse
     {
-        return response()->json(Workspace::from($request)->reports()->findOrFail($report))->header('Cache-Control', 'private, no-store');
+        $workspace = Workspace::from($request);
+        $draft = $workspace->reports()->findOrFail($report);
+        $ai->verifyScreenedIndex($workspace, $this->sourceIds($report));
+
+        return response()->json($workspace->reports()->findOrFail($draft->id))->header('Cache-Control', 'private, no-store');
     }
 
     public function store(Request $request, AiService $ai, WorkspaceUsage $usage): JsonResponse
@@ -49,8 +53,10 @@ class ReportController extends Controller
         $ids = $data['document_ids'];
         $title = self::TEMPLATES[$data['template']];
         abort_if($data['template'] === 'comparison' && count($ids) < 2, 422, 'Select at least two documents for a comparison report.');
-        abort_unless($workspace->documents()->whereIn('id', $ids)->retrievable()->count() === count($ids), 422,
-            'Select current published documents you can access.');
+        $selection = $workspace->documents()->whereIn('id', $ids)->retrievable();
+        $fields = ['id', 'name', 'sha256', 'version_number', 'index_generation'];
+        $sources = (clone $selection)->orderBy('id')->get($fields);
+        abort_unless($sources->count() === count($ids), 422, 'Select current published documents you can access.');
         $usage->reserve($workspace);
         $start = hrtime(true);
         $instruction = $data['template'] === 'comparison'
@@ -67,11 +73,14 @@ class ReportController extends Controller
         }
         $usage->record($workspace, (int) ((hrtime(true) - $start) / 1_000_000), $answer);
         abort_if(empty($answer['sources']), 422, 'There is insufficient evidence to create the report.');
-        $draft = DB::transaction(function () use ($workspace, $ids, $title, $data, $answer) {
+        $draft = DB::transaction(function () use ($workspace, $ids, $title, $data, $answer, $selection, $fields, $sources, $ai) {
             $workspace->authorize(lock: true);
             $this->lockDocuments($workspace, $ids);
-            $names = $workspace->documents()->whereIn('id', $ids)->retrievable()->pluck('name', 'id');
-            abort_unless($names->count() === count($ids), 409, 'Document access changed. Generate the report again.');
+            $current = $selection->orderBy('id')->get($fields);
+            abort_unless($current->map->getAttributes()->all() === $sources->map->getAttributes()->all(), 409,
+                'Document access changed. Generate the report again.');
+            $ai->verifyScreenedIndex($workspace, $current->modelKeys());
+            $names = $current->pluck('name', 'id');
             $draft = BusinessReport::create([
                 'user_id' => $workspace->userId, 'organization_id' => $workspace->organizationId,
                 'title' => $title, 'template' => $data['template'], 'model' => $answer['model'],
@@ -79,9 +88,11 @@ class ReportController extends Controller
                     fn (array $source) => [...$source, 'name' => $names->get((int) $source['document_id'])], $answer['sources'],
                 ),
             ]);
-            DB::table('business_report_documents')->insert(array_map(
-                fn ($id) => ['business_report_id' => $draft->id, 'document_id' => $id], $ids,
-            ));
+            DB::table('business_report_documents')->insert($current->map(fn (Document $document): array => [
+                'business_report_id' => $draft->id, 'document_id' => $document->id,
+                'source_sha256' => Document::requiresScreening() ? $document->sha256 : null,
+                'source_version' => Document::requiresScreening() ? $document->version_number : null,
+            ])->all());
 
             return $draft;
         });
@@ -89,13 +100,14 @@ class ReportController extends Controller
         return response()->json($draft, 201)->header('Cache-Control', 'private, no-store');
     }
 
-    public function update(Request $request, int $report): JsonResponse
+    public function update(Request $request, int $report, AiService $ai): JsonResponse
     {
         $workspace = Workspace::from($request);
         $data = $request->validate(['title' => ['required', 'string', 'max:120'], 'body' => ['required', 'string', 'max:16000']]);
-        $draft = DB::transaction(function () use ($workspace, $report, $data) {
+        $draft = DB::transaction(function () use ($workspace, $report, $data, $ai) {
             $workspace->authorize(lock: true);
             $draft = $this->authorizedForWrite($workspace, $report);
+            $ai->verifyScreenedIndex($workspace, $this->sourceIds($report));
             $draft->update([...$data, 'edited_at' => now()]);
 
             return $draft;
@@ -108,6 +120,7 @@ class ReportController extends Controller
     {
         $workspace = Workspace::from($request);
         $draft = $workspace->reports()->findOrFail($report);
+        $ai->verifyScreenedIndex($workspace, $this->sourceIds($report));
         try {
             $file = $ai->renderReport($draft);
         } catch (ConnectionException|RequestException) {
@@ -119,6 +132,8 @@ class ReportController extends Controller
             abort_if($latest->title !== $draft->title || $latest->body !== $draft->body || $latest->edited_at != $draft->edited_at,
                 409, 'The draft changed. Export it again.');
         });
+
+        $ai->verifyScreenedIndex($workspace, $this->sourceIds($report));
 
         return response($file)
             ->header('Content-Type', AiService::DOCX)
@@ -135,6 +150,11 @@ class ReportController extends Controller
         });
 
         return response()->noContent();
+    }
+
+    private function sourceIds(int $report): array
+    {
+        return DB::table('business_report_documents')->where('business_report_id', $report)->pluck('document_id')->all();
     }
 
     private function authorizedForWrite(Workspace $workspace, int $report): BusinessReport

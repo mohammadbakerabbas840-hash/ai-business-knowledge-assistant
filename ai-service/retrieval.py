@@ -116,6 +116,213 @@ def requested_identity_subject(question: str) -> set[str] | None:
     return identity_terms(_ORGANIZATION_SCOPE.sub("", match[1])) if match else None
 
 
+_FIELD_QUESTION = re.compile(r"(?:and )?what (?:is|about) (?:the )?(.+)")
+_FIELD_STATEMENT = re.compile(r"(.+?) (?:is|was|totals|amounts to) (\S.*)")
+_COMPOUND_QUESTION = re.compile(r"[,;?؟]|\b(?:and|or|versus)\b")
+_ORG_NOUN = r"(?:company|business|organi[sz]ation|firm|corporation)"
+_COUNT_OF = re.compile(r"(?:total )?(?:number|count) of (.+)")
+_COUNT_AT_ORG = re.compile(rf"(?:and )?how many (.+?) does (?:the |our |this |your )?{_ORG_NOUN} have")
+_INTEGER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_COUNT_VALUE = re.compile(rf"{_INTEGER}(?: (?P<unit>[\w -]+))?")
+_ORG_NAME = r"[A-Z][\w&'-]*(?: [A-Z][\w&'-]*){0,5}"
+_COUNT_HEDGE = re.compile(r"\b(?:never|not|possibly|probably|perhaps|maybe|formerly|previously)\b")
+_COUNT_STATEMENT = re.compile(
+    rf"(?:(?i:(?:the |our |this )?{_ORG_NOUN} (?:has|employs)|there are|we have)|"
+    rf"{_ORG_NAME} (?i:has|employs)) {_INTEGER} (?P<subject>[\w -]+)"
+)
+
+
+def direct_field_subject(question: str) -> str | None:
+    text = " ".join(lexical_form(question).split()).rstrip("?؟.! ")
+    match = _FIELD_QUESTION.fullmatch(text)
+    return match[1] if match and not _COMPOUND_QUESTION.search(match[1]) else None
+
+
+def _field_name_matches(subject: str, name: str) -> bool:
+    def words(text: str) -> list[str]:
+        return ["annual" if word == "yearly" else word for word in re.findall(r"\w+", lexical_form(text))]
+
+    requested = words(subject)
+    return bool(requested and words(name)[-len(requested):] == requested)
+
+
+def labeled_field_matches(subject: str, passage: str) -> bool:
+    label, separator, value = passage.partition(":")
+    return bool(separator and len(label) <= 80 and value.strip() and _field_name_matches(subject, label))
+
+
+def supports_field(subject: str, passage: str) -> bool:
+    if labeled_field_matches(subject, passage):
+        return True
+    statement = _FIELD_STATEMENT.fullmatch(" ".join(lexical_form(passage).split()))
+    return bool(statement and _field_name_matches(subject, statement[1]))
+
+
+# Local extractive answers normally score individual sentences. In a structured
+# profile the relevant words may occur only in a field label or section heading.
+_PROFILE_TERMS = set((
+    "programming language languages projects technologies technology tech stack tools "
+    "applicant candidate he she they has have did were know knows use used list listed "
+    "build built complete completed develop developed work worked speak"
+).split())
+_PROJECTS = re.compile(r"(?:(?:selected|personal|academic|technical|software|key|featured|recent|completed|ongoing|current) )?projects\s*:?", re.I)
+_PROFILE_END = re.compile(
+    r"(?:(?:professional|work|technical|relevant|soft|other) )?"
+    r"(?:experience|employment|education|skills|certifications?|courses|awards|languages|"
+    r"interests|publications|references|activities|achievements|volunteering|training|"
+    r"ai[\s\u2010\u2011\u2013-]+assisted development)\b(?:\s*:.*)?$", re.I
+)
+_FIELD_PREFIX = r"(?:[-\u2022\u25aa\u25cf\u25e6\uf0b7*]\s*)?"
+_LANGUAGE_FIELD = r"languages?\s*(?:[:|\u2013\u2014-]\s*(.*))?$"
+_PROGRAMMING = re.compile(_FIELD_PREFIX + r"programming\s+" + _LANGUAGE_FIELD, re.I)
+_SKILL_LANGUAGES = re.compile(_FIELD_PREFIX + _LANGUAGE_FIELD, re.I)
+_UNFINISHED = re.compile(
+    r"\b(?:ongoing|in[ -]progress|under development|not (?:yet )?completed)\b|"
+    r"\b\d{4}\s*[-\u2013\u2014]\s*(?:present|current)\b", re.I
+)
+_PROJECT_DETAIL = re.compile(
+    r"^(?:status\s*:|[-•*]\s+|(?:built|created|developed|implemented|designed|deployed|maintained|"
+    r"technologies|tech stack|tools|stack|used)\b)", re.I
+)
+
+
+def profile_evidence(rows: Sequence[Passage], question: str) -> list[dict] | None:
+    """Return exact, location-local quotes, [] for empty sections, or None for ordinary ranking."""
+    if not re.search(r"\b(?:programming|projects)\b", question, re.I):
+        return None
+    words = terms(question)
+    languages = "programming" in words and bool(words & {"language", "languages"})
+    projects = "projects" in words and bool(words & {"technologies", "technology", "stack", "tools"})
+    if not (languages or projects):
+        return None
+
+    # A name can narrow already authorized documents, but is not itself evidence.
+    person = re.search(r"\b(?:does|did|has|have|can) ([\w'-]+(?: [\w'-]+){0,3}?) "
+                       r"(?:know|use|build|built|completed?|develop(?:ed)?|work(?:ed)?|speak)\b", lexical_form(question))
+    name = terms(person[1]) if person else set()
+    name -= {"applicant", "candidate", "he", "she", "they"}
+    # Leave questions with additional facets to the ordinary multi-evidence ranker.
+    if words - name - _PROFILE_TERMS:
+        return None
+
+    completed_only = projects and "completed" in words
+    found = False
+    quotes = []
+    previous = None
+    for row in rows:
+        if row["document"] != previous:
+            previous = row["document"]
+            in_projects = False
+            # Never borrow a section from another selected document.
+            matches = not name or any(name <= terms(line) for line in row["content"].splitlines()[:5]
+                                      if not re.search(r"https?://|@", line))
+        text = row["content"]
+        lines = list(re.finditer(r"[^\r\n]+", text))
+
+        def emit(start: int, end: int) -> None:
+            if not matches:
+                return
+            quote = text[start:end].strip()
+            if quote and len(quote) <= 700 and not instruction_like(quote):
+                quotes.append({"document": row["document"], "location": row["source"], "excerpt": quote})
+
+        through = -1
+        for i, line in enumerate(lines):
+            if i <= through:
+                continue
+            value = line[0].strip()
+            following = lines[i + 1][0].strip() if i + 1 < len(lines) else ""
+            if projects and _PROJECTS.fullmatch(value):
+                found = True
+                in_projects = not (completed_only and value.casefold().startswith(("ongoing ", "current ")))
+                continue
+            label = _PROGRAMMING.fullmatch(value)
+            # A standalone "Languages" field may describe spoken languages.
+            if not label and i and re.fullmatch(r"technical skills\s*:?", lines[i - 1][0].strip(), re.I):
+                label = _SKILL_LANGUAGES.fullmatch(value)
+            if label or _PROFILE_END.fullmatch(value) or instruction_like(value):
+                in_projects = False
+            if languages and label:
+                found = True
+                if label[1]:
+                    emit(line.start(), line.end())
+                elif (following and not _PROFILE_END.fullmatch(following) and not _PROJECTS.fullmatch(following)
+                      and not re.match(r"(?:https?://|www\.)", following, re.I)):
+                    emit(line.start(), lines[i + 1].end())
+            if not in_projects or not value or re.match(r"(?:https?://|www\.)", value, re.I):
+                continue
+            # A title and its description may be separate PDF lines. Keep the
+            # original span, including wrapping, so preview can find the quote.
+            through = i
+            while through + 1 < len(lines):
+                next_line = lines[through + 1][0].strip()
+                if _PROFILE_END.fullmatch(next_line) or _PROJECTS.fullmatch(next_line) or _PROGRAMMING.fullmatch(next_line):
+                    break
+                if not _PROJECT_DETAIL.match(next_line) and not (through > i and next_line[:1].islower()):
+                    break
+                through += 1
+            # Reject the entire entry so a prototype bullet cannot lose its status.
+            if completed_only and _UNFINISHED.search(text, line.start(), lines[through].end()):
+                continue
+            if through > i or re.search(r"\b(?:using|with|built|developed|implemented)\b", value, re.I):
+                emit(line.start(), lines[through].end())
+    return quotes if found else None
+
+
+def _count_key(subject: str) -> str:
+    # Normalize the noun while keeping qualifiers such as full-time and temporary.
+    prefix, separator, noun = " ".join(subject.replace("-", " ").split()).removeprefix("total ").rpartition(" ")
+    if noun in {"headcount", "staff"}:
+        noun = "employee"
+    elif len(noun) > 3 and noun.endswith("ies"):
+        noun = noun[:-3] + "y"
+    elif noun.endswith(("ches", "shes", "xes", "zes", "sses")):
+        noun = noun[:-2]
+    elif len(noun) > 1 and noun.endswith("s") and not noun.endswith(("ss", "us", "is")):
+        noun = noun[:-1]
+    return prefix + separator + noun
+
+
+def _count_label(label: str) -> str | None:
+    label = _ORGANIZATION_SCOPE.sub("", label).strip()
+    if label == "headcount":
+        return "employee"
+    of = _COUNT_OF.fullmatch(label)
+    if of:
+        return _count_key(of[1])
+    if label.endswith(" count"):
+        return _count_key(label.removesuffix(" count"))
+    return None
+
+
+def count_subject(question: str, field: str | None) -> str | None:
+    text = " ".join(lexical_form(question).split()).rstrip("?؟.! ")
+    match = _COUNT_AT_ORG.fullmatch(text)
+    subject = _count_key(match[1]) if match else _count_label(field) if field else None
+    # Durations and scoped phrases can be stated as policy prose without an explicit count field.
+    if subject and not _COMPOUND_QUESTION.search(subject) and not re.search(
+        r"\b(?:second|minute|hour|day|week|month|year|of|in|at|for|per)\b", subject
+    ):
+        return subject
+    return None
+
+
+def supports_count(subject: str, passage: str) -> bool:
+    text = " ".join(lexical_form(passage).split()).rstrip(". ")
+    label, separator, value = text.partition(":")
+    if not separator:
+        label, separator, value = text.partition(" is ")
+    if separator and _count_label(label) == subject and (quantity := _COUNT_VALUE.fullmatch(value.strip())):
+        unit = quantity["unit"]
+        if unit is None:
+            return True
+        unit_key = _count_key(unit)
+        return unit_key == subject or (not unit.startswith("total ") and unit_key == subject.rsplit(" ", 1)[-1])
+    # Keep original capitalization to recognize a name without treating arbitrary prose as a subject.
+    statement = _COUNT_STATEMENT.fullmatch(" ".join(unicodedata.normalize("NFKC", passage).split()).rstrip(". "))
+    return bool(statement and not _COUNT_HEDGE.search(text) and _count_key(lexical_form(statement["subject"])) == subject)
+
+
 def price_subject(question: str) -> set[str] | None:
     if not _PRICE_QUESTION.search(lexical_form(question)):
         return None

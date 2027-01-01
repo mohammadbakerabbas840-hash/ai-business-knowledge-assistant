@@ -46,6 +46,9 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
   const [calculatedAt, setCalculatedAt] = useState('');
   const [result, setResult] = useState<SpreadsheetResult | null>(null);
   const [order, setOrder] = useState(false);
+  const [resultFilter, setResultFilter] = useState('');
+  const [resultPage, setResultPage] = useState(0);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   async function load(options: { sheet?: string; question?: string }) {
@@ -54,6 +57,8 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
     try {
       const next = await request(Number(documentId), options);
       setResult(next);
+      setResultPage(0);
+      setResultFilter('');
       setSheets(next.sheets);
       selectSheet(next.sheet);
       setSubmittedQuestion(options.question ?? '');
@@ -73,6 +78,7 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
 
   async function exportAnalysis(format: 'xlsx' | 'csv' | 'print' | 'pdf') {
     setBusy(true);
+    setExporting(true);
     setError('');
     try {
       if (format === 'pdf') {
@@ -101,9 +107,15 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
       setError(reason instanceof Error ? reason.message : t("Spreadsheet export failed."));
     } finally {
       setBusy(false);
+      setExporting(false);
     }
   }
   const values = result?.analysis?.results ?? [];
+  const filteredValues = values.filter(item => item.label.toLocaleLowerCase().includes(resultFilter.trim().toLocaleLowerCase()));
+  const orderedValues = order ? filteredValues.toSorted((left, right) =>
+    (right.value === null ? -Infinity : Number(right.value)) - (left.value === null ? -Infinity : Number(left.value))) : filteredValues;
+  const pageCount = Math.max(1, Math.ceil(orderedValues.length / 25));
+  const activePage = Math.min(resultPage, pageCount - 1);
   const maximum = Math.max(1, ...values.map(item => Math.abs(Number(item.value))));
   const analysis = result?.analysis;
   const operation = analysis ? translateInterfaceValue(locale, analysis.operation) : '';
@@ -130,7 +142,7 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
       </select></label>}
       <button disabled={!documentId || busy}>{t("Load sheet")}</button>
     </form>}
-    {busy && <p role="status">{t("Reading spreadsheet…")}</p>}
+    {busy && <p role="status" className="activityLabel">{exporting ? t("Preparing download…") : t("Reading spreadsheet…")}</p>}
     {error && <p role="alert" className="error">{error}</p>}
     {result && <>
       <p dir="auto">{result.sheet}</p>
@@ -217,21 +229,23 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
           </table>
         </div>}
         {values.length ? <>
-          <button type="button" onClick={() => setOrder(!order)} aria-pressed={order}>{t("Sort by largest value")}</button>
+          <button type="button" onClick={() => { setOrder(!order); setResultPage(0); }} aria-pressed={order}>{t("Sort by largest value")}</button>
           <button type="button" disabled={busy} onClick={() => void exportAnalysis('csv')}>{t("Export CSV")}</button>
           <button type="button" disabled={busy} onClick={() => void exportAnalysis('xlsx')}>{t("Export XLSX")}</button>
           <button type="button" disabled={busy} onClick={() => void exportAnalysis('pdf')}>{t('Download PDF')}</button>
           <button type="button" disabled={busy} onClick={() => void exportAnalysis('print')}>{t("Print or save PDF")}</button>
-          <SpreadsheetChart key={submittedQuestion} values={values}
+          <SpreadsheetChart key={submittedQuestion} values={values} pivotColumns={result.analysis.pivot?.columns}
             timeline={!result.analysis.compared_sheets && (Boolean(result.analysis.period) ||
               ['running total', 'cumulative growth'].includes(result.analysis.operation))}
             additive={['total', 'count'].includes(result.analysis.operation) && !result.analysis.compared_sheets} />
+          <label className="resultFilter">{t('Filter result groups')}{' '}<input type="search" value={resultFilter} dir="auto" maxLength={90}
+            onChange={event => { setResultFilter(event.target.value); setResultPage(0); }} /></label>
+          {!orderedValues.length && <p role="status">{t('No groups match this filter.')}</p>}
           <div className="spreadsheetTable" tabIndex={0} role="region" aria-label={t("Spreadsheet analysis results")}>
             <table>
               <caption>{t("Calculated values and spreadsheet source rows")}</caption>
               <thead><tr><th scope="col">{t("Group")}</th><th scope="col">{t("Value")}</th>{result.analysis.period && <th scope="col">{t("Previous period change")}</th>}<th scope="col">{t("Relative magnitude")}</th><th scope="col">{t("Source rows")}</th></tr></thead>
-              <tbody>{(order ? values.toSorted((left, right) =>
-                (right.value === null ? -Infinity : Number(right.value)) - (left.value === null ? -Infinity : Number(left.value))) : values).map(item =>
+              <tbody>{orderedValues.slice(activePage * 25, (activePage + 1) * 25).map(item =>
                 <tr key={(item.source_sheet ?? result.sheet) + ':' + item.rows[0]}><th scope="row" dir="auto">{item.label}</th><td><bdi>{displayValue(item.value)}</bdi></td>
                   {result.analysis?.period && <td><bdi>{displayPercentage(item.previous_period_change_pct)}</bdi></td>}
                   <td>{item.value !== null && <meter min={0} max={maximum} value={Math.abs(Number(item.value))}
@@ -239,6 +253,11 @@ export function SpreadsheetWorkspace({ documents, request, exportResults, downlo
                   <td>{item.rows.map(value => number.format(value)).join(locale === 'ar' ? '، ' : ', ')}</td></tr>)}</tbody>
             </table>
           </div>
+          {pageCount > 1 && <div className="previewPages">
+            <button type="button" disabled={activePage === 0} onClick={() => setResultPage(activePage - 1)}>{t('Previous page')}</button>
+            <span role="status">{number.format(activePage + 1)} / {number.format(pageCount)}</span>
+            <button type="button" disabled={activePage === pageCount - 1} onClick={() => setResultPage(activePage + 1)}>{t('Next page')}</button>
+          </div>}
         </> : <p>{t("No rows matched this calculation.")}</p>}
       </>}
     </>}

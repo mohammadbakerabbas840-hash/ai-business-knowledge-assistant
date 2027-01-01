@@ -11,7 +11,7 @@ WORKDIR /app
 
 COPY . .
 
-RUN composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader \
+RUN composer --version && composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader \
     && printf 'upload_max_filesize=10M\npost_max_size=12M\n' > "$PHP_INI_DIR/conf.d/uploads.ini"
 
 COPY supervisord.conf /etc/supervisor/supervisord.conf

@@ -3,7 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\Conversation;
+use App\Models\Document;
 use App\Models\Organization;
+use App\Services\AiService;
 use App\Services\Workspace;
 use App\Services\WorkspaceNotifications;
 use Illuminate\Http\JsonResponse;
@@ -37,7 +39,7 @@ class ConversationShareController extends Controller
         return response()->json($threads)->header('Cache-Control', 'private, no-store');
     }
 
-    public function show(Request $request, int $conversation): JsonResponse
+    public function show(Request $request, int $conversation, AiService $ai): JsonResponse
     {
         $workspace = Workspace::from($request);
         $result = DB::transaction(function () use ($workspace, $conversation) {
@@ -57,6 +59,12 @@ class ConversationShareController extends Controller
                 'messages' => $messages,
             ];
         }, attempts: 3);
+
+        if (Document::requiresScreening()) {
+            $ids = DB::table('conversation_documents')->where('conversation_id', $conversation)->pluck('document_id')->all();
+            $ai->verifyScreenedIndex($workspace, $ids);
+            abort_unless($workspace->sharedConversations()->where('conversations.id', $conversation)->exists(), 404);
+        }
 
         return response()->json($result)->header('Cache-Control', 'private, no-store');
     }
@@ -90,7 +98,7 @@ class ConversationShareController extends Controller
             $ids = $workspace->lockConversationSources($thread);
             $recipient = new Workspace($member, $workspace->organizationId);
             $recipient->authorize(lock: true);
-            abort_unless($recipient->documents()->where('status', 'ready')->whereIn('id', $ids)->count() === $ids->count(),
+            abort_unless($recipient->documents()->screened()->where('status', 'ready')->whereIn('id', $ids)->count() === $ids->count(),
                 422, __('The member needs access to every source document.'));
             $last = $thread->messages()->reorder()->max('id');
             abort_if($last === null, 422, __('This conversation has no messages to share.'));

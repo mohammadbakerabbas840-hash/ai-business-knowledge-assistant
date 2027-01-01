@@ -4,13 +4,17 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  RELEASE_REVISION: ${{ github.sha }}
 
 jobs:
   synthetic-regression:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       NEXT_TELEMETRY_DISABLED: "1"
+      AI_MODE: local
+      LARAVEL_URL: http://127.0.0.1:8000
     steps:
       - uses: actions/checkout@v5
       - uses: shivammathur/setup-php@v2
@@ -28,19 +32,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y fonts-dejavu-core poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-ara
+          composer --version
           composer install --working-dir=backend --no-interaction --prefer-dist
           python -m pip install -r ai-service/requirements.lock.txt
           npm --prefix frontend ci
       - name: Setup local fixture environment
         run: |
           python scripts/configure_local.py
+          sed -n 's/^AI_SERVICE_TOKEN=/::add-mask::/p' backend/.env
+          python scripts/check_configuration.py --ai-env ai-service/.env --laravel-env backend/.env --indexed-with local-excerpts
           cd backend
           php artisan key:generate --no-interaction
+          sed -n 's/^APP_KEY=/::add-mask::/p' .env
           php artisan migrate --no-interaction
       - name: Unit and service integration tests
         run: |
           (cd backend && php artisan test --compact)
-          python -m pytest -q ai-service scripts/test_local_backup.py scripts/test_benchmark.py
+          python -m pytest -q ai-service scripts/test_local_backup.py scripts/test_benchmark.py scripts/test_configuration.py scripts/test_check_persistence.py
+          node --test frontend/release-settings.test.mjs
           npm --prefix frontend run build
           mkdir -p artifacts
           node frontend/interface-audit.mjs > artifacts/interface-audit.json
@@ -48,20 +57,68 @@ jobs:
         run: |
           python scripts/benchmark.py --split development --output artifacts --gate
           python scripts/benchmark.py --split held-out --output artifacts --gate
+          python scripts/check_rag_holdouts.py --output artifacts/generalization
           python scripts/benchmark_corrective.py --output artifacts/corrective
       - name: End-to-end smoke test
+        env:
+          DOCUMENT_SCREENING_MODE: required
+          CLAMD_HOST: 127.0.0.1
+          COMPOSE_PROJECT_NAME: strict-parser-ci
         run: |
-          (cd ai-service && exec python -m uvicorn main:app --host 127.0.0.1 --port 8001) &
+          # Use the production numeric peers, never a same-user parser fallback in this gate.
+          # These two placeholders are only for interpolation. Laravel and SQLite run on the runner.
+          ci_compose() {
+            APP_KEY=unused POSTGRES_PASSWORD=unused docker compose --env-file ai-service/.env "$@"
+          }
+          ci_compose build parser ai
+          ci_compose up -d --wait --wait-timeout 120 parser
+          ci_compose run -d --no-deps --name strict-parser-ci-ai -p 127.0.0.1:8001:8001 ai
+          docker exec -i strict-parser-ci-ai python - < scripts/fixture_scanner.py &
           (cd backend && exec php -d upload_max_filesize=10M -d post_max_size=12M artisan serve --host=127.0.0.1 --port=8000) &
           (cd backend && exec php artisan queue:work --timeout=330 --tries=1) &
           (cd frontend && exec npm run start) &
           trap 'jobs -pr | xargs -r kill' EXIT
+          # Docker may accept TCP and reset the first read before Uvicorn binds.
+          # Only poll these fixed loopback URLs. Never print response bodies or headers.
           for url in http://127.0.0.1:8001/health http://127.0.0.1:8000/up http://127.0.0.1:3000; do
-            curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 "$url" >/dev/null
+            deadline=$((SECONDS + 30))
+            attempt=0
+            while true; do
+              remaining=$((deadline - SECONDS))
+              if (( remaining <= 0 )); then
+                echo "::error::Startup deadline exceeded for $url"
+                exit 1
+              fi
+              attempt=$((attempt + 1))
+              rc=0
+              status=$(curl --disable --silent --noproxy '*' --connect-timeout 2 \
+                --max-time "$((remaining < 3 ? remaining : 3))" \
+                --output /dev/null --write-out '%{http_code}' "$url") || rc=$?
+              echo "Startup $url attempt=$attempt curl=$rc http=$status"
+              case "$rc:$status" in
+                0:200) break ;;
+                7:*|28:*|52:*|56:*|0:408|0:429|0:500|0:502|0:503|0:504) ;;
+                *) echo "::error::Unexpected startup result for $url"; exit 1 ;;
+              esac
+              if (( SECONDS + 2 >= deadline )); then
+                echo "::error::Startup retry budget exhausted for $url"
+                exit 1
+              fi
+              sleep 2
+            done
           done
+          (cd ai-service && python readiness_probe.py)
           python scripts/evaluate.py
           python scripts/evaluate_organizations.py
           python scripts/load_local_readiness.py
+          python scripts/check_release.py --url http://127.0.0.1:3000 --revision "$RELEASE_REVISION"
+      - name: Stop isolated strict parser fixtures
+        if: always() && hashFiles('ai-service/.env') != ''
+        env:
+          COMPOSE_PROJECT_NAME: strict-parser-ci
+          APP_KEY: unused
+          POSTGRES_PASSWORD: unused
+        run: docker compose --env-file ai-service/.env down --remove-orphans
       - name: Dependency advisory checks
         run: |
           composer audit --locked --working-dir=backend
@@ -75,27 +132,177 @@ jobs:
           path: artifacts/
 
   container-smoke:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       COMPOSE_PROJECT_NAME: knowledge-smoke
       AI_MODE: local
+      APP_ENV: local
+      DOCUMENT_SCREENING_MODE: synthetic-local
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
       - name: Build and start synthetic PostgreSQL stack
         run: |
+          set +x
+          app_key="$(openssl rand -base64 32)"
+          service_token="$(openssl rand -hex 32)"
+          db_password="$(openssl rand -hex 32)"
+          # Send masks to the runner before exporting values to subsequent steps.
+          printf '::add-mask::%s\n' "base64:$app_key" "$app_key" "$service_token" "$db_password"
           {
-            printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)"
-            printf 'AI_SERVICE_TOKEN=%s\n' "$(openssl rand -hex 32)"
-            printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
+            printf 'APP_KEY=base64:%s\n' "$app_key"
+            printf 'AI_SERVICE_TOKEN=%s\n' "$service_token"
+            printf 'POSTGRES_PASSWORD=%s\n' "$db_password"
           } >> "$GITHUB_ENV"
       - name: Verify Compose, isolated parser, and workspace permissions
         run: |
           docker compose config --quiet
           docker compose up --build --wait --wait-timeout 120
+          python3 scripts/check_parser_isolation.py --project "$COMPOSE_PROJECT_NAME"
+          docker compose exec -T api composer --version
           curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:3000 >/dev/null
           python3 scripts/evaluate.py
           python3 scripts/evaluate_organizations.py
+          python3 scripts/check_release.py --url http://127.0.0.1:3000 --revision "$RELEASE_REVISION"
+          python3 scripts/check_persistence.py --project "$COMPOSE_PROJECT_NAME"
+      - name: Verify browser auth, locale, chat, downloads and collaboration
+        run: |
+          chrome="$(command -v google-chrome)"
+          origin=http://127.0.0.1:3000
+          # All browser registrations and sign-ins use the same proxy address.
+          # Allow each fixture batch its normal authentication rate-limit window.
+          sleep 61
+          node scripts/preview_browser.mjs "$chrome" "$origin" --auth
+          sleep 61
+          node scripts/preview_browser.mjs "$chrome" "$origin" --models
+          node scripts/preview_browser.mjs "$chrome" "$origin" --composer
+          node scripts/preview_browser.mjs "$chrome" "$origin" --stream-chat --stream-faults
+          node scripts/preview_browser.mjs "$chrome" "$origin" --original-downloads
+          node scripts/preview_browser.mjs "$chrome" "$origin" --collaboration --reviews
+          sleep 61
+          node scripts/preview_browser.mjs "$chrome" "$origin" --spreadsheet
       - name: Remove synthetic stack
         if: always()
         run: docker compose down --volumes
+
+  postgres-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: knowledge
+          POSTGRES_PASSWORD: synthetic-ci-only
+          POSTGRES_DB: knowledge_ci
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U knowledge -d knowledge_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DB_DATABASE: knowledge_ci
+      DB_USERNAME: knowledge
+      DB_PASSWORD: synthetic-ci-only
+      RUN_PG_NOTIFICATION_BARRIER: "1"
+      AI_MODE: local
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          extensions: pdo_pgsql, pgsql, mbstring
+          coverage: none
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install locked dependencies
+        run: |
+          composer --version
+          composer install --working-dir=backend --no-interaction --prefer-dist
+          python -m pip install -r ai-service/requirements.lock.txt
+      - name: Verify PostgreSQL authorization and overlapping transactions
+        run: |
+          python scripts/configure_local.py
+          sed -n 's/^AI_SERVICE_TOKEN=/::add-mask::/p' backend/.env
+          cd backend
+          php artisan key:generate --no-interaction
+          sed -n 's/^APP_KEY=/::add-mask::/p' .env
+          php vendor/phpunit/phpunit/phpunit --fail-on-skipped
+      - name: Verify PostgreSQL vector persistence, leasing and import
+        env:
+          PGPASSWORD: synthetic-ci-only
+          TEST_PGVECTOR_IMPORT: "1"
+        run: |
+          for database in vector_ci import_ci; do
+            createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USERNAME" "$database"
+            psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USERNAME" -d "$database" -v ON_ERROR_STOP=1 -f ai-service/index_schema.sql
+          done
+          verify_postgres_cases() {
+            local database="$1" name report
+            shift
+            report="/tmp/$database-test.xml"
+            local -a cases=()
+            for name in "$@"; do
+              cases+=("ai-service/test_postgres_index.py::$name")
+            done
+            TEST_PGVECTOR_DSN="postgresql://$DB_USERNAME:$PGPASSWORD@$DB_HOST:$DB_PORT/$database" \
+              python -m pytest -q "${cases[@]}" --junitxml="$report"
+            python - "$report" "$@" <<'PY'
+          import sys
+          from collections import Counter
+          from xml.etree import ElementTree
+
+          report, *expected = sys.argv[1:]
+          passed = Counter()
+          for case in ElementTree.parse(report).iter("testcase"):
+              identity = f"{case.get('classname')}.{case.get('name')}"
+              for outcome in ("skipped", "failure", "error"):
+                  if case.find(outcome) is not None:
+                      raise SystemExit(f"{identity}: {outcome} in {report}")
+              passed[case.get("name")] += 1
+          required = Counter(expected)
+          if passed != required:
+              raise SystemExit(
+                  f"{report} did not verify exactly the mandatory PostgreSQL cases. "
+                  f"Missing: {list((required - passed).elements())}. "
+                  f"Unexpected or duplicate: {list((passed - required).elements())}."
+              )
+          print(f"{report}: verified {sum(passed.values())} mandatory PostgreSQL cases")
+          PY
+          }
+
+          verify_postgres_cases vector_ci \
+            test_postgres_persists_vector_generations_and_tombstones_across_app_lifecycles \
+            test_postgres_lease_excludes_a_second_worker_and_deletion_fences_the_first \
+            test_postgres_concurrent_requests_reserve_against_one_daily_budget
+          # Import requires an empty database, separate from the persistence tests.
+          verify_postgres_cases import_ci \
+            test_sqlite_index_can_import_once_without_mutating_source
+
+  release-gate:
+    runs-on: ubuntu-24.04
+    if: ${{ always() }}
+    needs: [synthetic-regression, container-smoke, postgres-regression]
+    steps:
+      - name: Require all automated qualification jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          checks = json.loads(os.environ["RESULTS"])
+          required = {"synthetic-regression", "container-smoke", "postgres-regression"}
+          failed = sorted(job for job in required | checks.keys() if checks.get(job, {}).get("result") != "success")
+          if failed:
+              raise SystemExit("Release gate failed: " + ", ".join(failed))
+          PY

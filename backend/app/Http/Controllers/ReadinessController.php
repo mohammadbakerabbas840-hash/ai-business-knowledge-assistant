@@ -3,17 +3,18 @@
 namespace App\Http\Controllers;
 
 use App\Services\AiService;
+use App\Services\DocumentStorage;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Throwable;
 
 class ReadinessController extends Controller
 {
-    public function __invoke(AiService $ai): JsonResponse
+    public function __invoke(AiService $ai, DocumentStorage $storage): JsonResponse
     {
         try {
             DB::select('SELECT 1');
-            $ready = $ai->isReady();
+            $ready = $storage->ready() && $ai->isReady();
         } catch (Throwable) {
             $ready = false;
         }

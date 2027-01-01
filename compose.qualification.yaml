@@ -1,0 +1,122 @@
+# Apply after compose.yaml and compose.fpm.yaml. New database or isolated restore only.
+x-runtime: &runtime
+  DB_USERNAME: knowledge_runtime
+  DB_PASSWORD: ${RUNTIME_PASSWORD:?Supply the restricted application credential}
+  DOCUMENT_SCREENING_MODE: required
+  REQUIRE_MALWARE_SCAN: "true"
+  DOCUMENT_SIGNATURE_MAX_AGE_SECONDS: "86400"
+
+x-admin: &admin
+  image: postgres:17
+  profiles: [provision]
+  networks: [sql]
+  user: postgres
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  database:
+    networks: [sql]
+  bootstrap:
+    <<: *admin
+    environment:
+      PGHOST: database
+      PGUSER: knowledge
+      PGDATABASE: knowledge
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      MIGRATION_PASSWORD: ${MIGRATION_PASSWORD:-}
+      RUNTIME_PASSWORD: ${RUNTIME_PASSWORD:?}
+    volumes:
+      - ./scripts/qualification-bootstrap.sh:/bootstrap.sh:ro
+    entrypoint: [sh, /bootstrap.sh]
+  migrate:
+    profiles: [provision]
+    build: ./backend
+    networks: [sql]
+    user: www-data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      LOG_CHANNEL: stderr
+      DB_CONNECTION: pgsql
+      DB_HOST: database
+      DB_DATABASE: knowledge
+      DB_USERNAME: knowledge_migrate
+      DB_PASSWORD: ${MIGRATION_PASSWORD:-}
+    command: ["php", "artisan", "migrate", "--force", "--no-interaction"]
+  grants:
+    <<: *admin
+    environment:
+      PGHOST: database
+      PGDATABASE: knowledge
+      PGUSER: knowledge_migrate
+      PGPASSWORD: ${MIGRATION_PASSWORD:-}
+    volumes:
+      - ./scripts/qualification-grants.sql:/grants.sql:ro
+    entrypoint: ["psql", "-X", "-w", "-v", "ON_ERROR_STOP=1", "-f", "/grants.sql"]
+  php:
+    networks: [sql, processing]
+    environment: *runtime
+    command: ["sh", "-ec", "chown www-data:www-data /app/storage/app/private && exec php-fpm"]
+    volumes:
+      - fastcgi:/run/fastcgi
+      - ./scripts/qualification-fpm.conf:/usr/local/etc/php-fpm.d/zzzz-private.conf:ro
+  api:
+    networks: [web]
+    tmpfs: ["/var/cache/nginx/client_temp:rw,noexec,nodev,nosuid,size=64m,uid=101,gid=101,mode=0700"]
+    volumes: !override
+      - fastcgi:/run/fastcgi:ro
+      - ./scripts/qualification.nginx.conf:/etc/nginx/conf.d/default.conf:ro
+  frontend:
+    networks: [web, ingress]
+  worker:
+    networks: [sql, processing]
+    environment: *runtime
+  scheduler:
+    networks: [sql]
+    environment: *runtime
+  ai:
+    networks: [processing, scan]
+    environment:
+      DOCUMENT_SCREENING_MODE: required
+      REQUIRE_MALWARE_SCAN: "true"
+      DOCUMENT_SIGNATURE_MAX_AGE_SECONDS: "86400"
+      CLAMD_HOST: scan-gate
+      CLAMD_PORT: "3310"
+  scan-gate:
+    build:
+      context: ./ai-service
+      target: ai
+    networks: [scan, blue, green]
+    user: "12005:12005"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 16
+    mem_limit: 128m
+    restart: unless-stopped
+    volumes:
+      - ./scripts/scan_gateway.py:/gateway.py:ro
+      - ${SCAN_ROUTE_DIR:?Supply a private scanner routing directory}:/etc/scan-route:ro
+    command: ["python", "-I", "-B", "/gateway.py"]
+    stop_grace_period: 20s
+
+networks:
+  sql: {internal: true}
+  processing: {internal: true}
+  web: {internal: true}
+  ingress: {}
+  scan: {internal: true}
+  blue: {internal: true}
+  green: {internal: true}
+
+volumes:
+  fastcgi:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=16,uid=0,gid=101,mode=0750,noexec,nosuid,nodev"

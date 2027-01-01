@@ -30,7 +30,7 @@ class WorkspaceUsage
         $usage = (array) ($answer['usage'] ?? []);
         $local = in_array($model, ['local-router', 'local-excerpts'], true);
         $configured = config('ai.generation_rates');
-        $rates = is_array($configured) ? ($configured[$model ?? ''] ?? []) : [];
+        $rates = is_array($configured) ? ($configured[$model ?? ''] ?? $configured[$answer['configured_model'] ?? ''] ?? []) : [];
         $cost = $local ? 0 : null;
         if (is_array($rates) && isset($usage['prompt_tokens'], $usage['completion_tokens'], $rates['input'], $rates['output'])
             && is_int($rates['input']) && is_int($rates['output'])

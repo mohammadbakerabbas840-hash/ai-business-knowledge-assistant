@@ -64,6 +64,12 @@ def test_configuration_errors_do_not_include_private_values(tmp_path):
         assert OPENAI_FIXTURE not in str(error.value)
 
 
+def test_openai_configuration_cannot_use_reserved_local_router_identity(tmp_path):
+    with pytest.raises(ConfigurationError, match="invalid"):
+        load_provider_settings({"AI_MODE": "provider", "OPENAI_API_KEY": OPENAI_FIXTURE,
+                                "OPENAI_MODELS": "local-router"}, {}, tmp_path / "absent")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows local file access is restricted via its ACL")
 def test_posix_rejects_a_group_readable_secrets_file(tmp_path):
     private = tmp_path / "secrets.toml"
@@ -73,15 +79,14 @@ def test_posix_rejects_a_group_readable_secrets_file(tmp_path):
         load_provider_settings({}, {}, private)
 
 
-def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_path, monkeypatch):
+def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_path, monkeypatch, parser_fixture):
     write_toml(tmp_path / "secrets.toml",
                f'[openai]\napi_key = "{OPENAI_FIXTURE}"\n[gemini]\napi_key = "{GEMINI_FIXTURE}"')
     monkeypatch.setenv("AI_MODE", "provider")
     monkeypatch.setenv("AI_GENERATION_PROVIDER", "gemini")
     monkeypatch.setenv("AI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("AI_SERVICE_TOKEN", "fixture-service-token")
-    monkeypatch.setenv("REQUIRE_MALWARE_SCAN", "false")
-    monkeypatch.setenv("PARSER_SOCKET", "")
+    monkeypatch.setattr(main, "scan_document", lambda _content: int(__import__("time").time()))
     calls = []
     evidence = "Annual leave is 20 days."
     finish = json.dumps({"claims": [{"text": evidence, "evidence": [{"source_id": 1, "quote": evidence}]}]})
@@ -127,7 +132,7 @@ def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_pat
     monkeypatch.setattr(provider_api.httpx, "Client", create_client)
     query = {"owner_id": "1", "document_ids": ["1"], "question": "How much annual leave is offered?"}
     tenant = "org-019c6d1e-1f20-7a00-8000-000000000001"
-    with TestClient(main.app, headers={"X-Service-Token": "fixture-service-token"}) as client:
+    with TestClient(main.app, headers={"X-Service-Token": "fixture-service-token", "X-Personal-Provider-Consent": "true"}) as client:
         root = client.get("/", follow_redirects=False)
         assert root.status_code == 307 and root.headers["location"] == "/health"
         assert client.get("/health").json() == {"status": "ok"}
@@ -150,8 +155,11 @@ def test_provider_switch_keeps_embeddings_and_enforces_workspace_consent(tmp_pat
         org_query = {**query, "owner_id": tenant}
         assert client.post("/chat", json=org_query).status_code == 403
         permitted = {"X-Allow-Provider": "true"}
-        assert client.post("/chat", json=org_query, headers=permitted).json()["model"] == "gpt-4.1-mini"
-        assert client.post("/chat", json={**org_query, "model": MODEL}, headers=permitted).status_code == 422
+        assert client.post("/chat", json=org_query, headers=permitted).json()["model"] == MODEL
+        assert client.post("/chat", json={**org_query, "model": MODEL}, headers=permitted).json()["model"] == MODEL
+        assert client.post("/chat", json={**org_query, "model": MODEL},
+                           headers={**permitted, "X-Allowed-Models": "gpt-4.1-mini"}).status_code == 422
+        assert client.post("/chat", json=org_query, headers={**permitted, "X-Allowed-Models": "gpt-4.1-mini"}).json()["model"] == "gpt-4.1-mini"
         assert client.post("/chat", json=org_query, headers={**permitted, "X-Required-Model": MODEL}).json()["model"] == MODEL
     assert {model for url, model in calls if url.endswith("/embeddings")} == {"text-embedding-3-small"}
 

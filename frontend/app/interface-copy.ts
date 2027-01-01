@@ -6,7 +6,7 @@ export function interfaceFormattingLocale(locale: InterfaceLocale): string {
 
 const en = {
   brand: 'Business Knowledge', workspace: 'Workspace', knowledge: 'Knowledge', management: 'Management',
-  overview: 'Overview', chat: 'AI Assistant', history: 'Conversations', search: 'Search', reviews: 'Reviews',
+  intelligence: 'Business intelligence', overview: 'Home', chat: 'AI Assistant', history: 'Conversations', search: 'Search', reviews: 'Reviews',
   documents: 'Documents', comparison: 'Compare documents', reports: 'Business reports', spreadsheet: 'Spreadsheet analytics',
   analytics: 'Usage analytics', feedback: 'Feedback review', administration: 'Organization',
   nav: 'Workspace navigation', menu: 'Menu', sidebar: 'Workspace menu', personal: 'Personal', personalWorkspace: 'Personal workspace',
@@ -27,8 +27,9 @@ const en = {
 } as const;
 
 const ar: Record<keyof typeof en, string> = {
+  intelligence: 'ذكاء الأعمال',
   brand: 'معرفة الأعمال', workspace: 'مساحة العمل', knowledge: 'المعرفة', management: 'الإدارة',
-  overview: 'نظرة عامة', chat: 'المساعد الذكي', history: 'المحادثات', search: 'البحث', reviews: 'المراجعات',
+  overview: 'الرئيسية', chat: 'المساعد الذكي', history: 'المحادثات', search: 'البحث', reviews: 'المراجعات',
   documents: 'المستندات', comparison: 'مقارنة المستندات', reports: 'تقارير الأعمال', spreadsheet: 'تحليل جداول البيانات',
   analytics: 'تحليلات الاستخدام', feedback: 'مراجعة الملاحظات', administration: 'المؤسسة',
   nav: 'التنقّل في مساحة العمل', menu: 'القائمة', sidebar: 'قائمة مساحة العمل', personal: 'شخصية', personalWorkspace: 'مساحة العمل الشخصية',
