@@ -40,7 +40,7 @@ class DocumentQuarantineTest extends TestCase
     private function fakeScreening(array $routes, int $generation = 0): void
     {
         Http::fake($routes + [
-            '*/version' => Http::response(['protocol' => AiService::PROTOCOL, 'revision' => 'unidentified',
+            '*/version' => Http::response(['protocol' => AiService::PROTOCOL, 'revision' => config('app.release_revision') ?: 'unidentified',
                 'quarantine' => Document::screeningContract()]),
             '*/index/status' => fn ($request) => Http::response(['documents' => [
                 $request['document_ids'][0] => ['generation' => $generation, 'chunks' => 1],
@@ -105,6 +105,23 @@ class DocumentQuarantineTest extends TestCase
             $this->index($document, fails: true);
         }
         Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/documents'));
+    }
+
+    public function test_mismatched_screening_revision_blocks_dispatch_even_when_the_contract_matches(): void
+    {
+        config(['app.release_revision' => 'aabbccd']);
+        Sanctum::actingAs(User::factory()->create());
+        $document = $this->upload();
+        Http::fake(['*/version' => Http::response([
+            'protocol' => AiService::PROTOCOL,
+            'revision' => 'ddeeff0',
+            'quarantine' => Document::screeningContract(),
+        ])]);
+
+        $this->index($document, fails: true);
+
+        Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/documents'));
+        $this->assertDatabaseHas('documents', ['id' => $document->id, 'status' => 'failed']);
     }
 
     public function test_stale_signature_and_future_receipt_cannot_publish(): void

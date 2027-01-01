@@ -39,9 +39,11 @@ jobs:
       - name: Setup local fixture environment
         run: |
           python scripts/configure_local.py
+          sed -n 's/^AI_SERVICE_TOKEN=/::add-mask::/p' backend/.env
           python scripts/check_configuration.py --ai-env ai-service/.env --laravel-env backend/.env --indexed-with local-excerpts
           cd backend
           php artisan key:generate --no-interaction
+          sed -n 's/^APP_KEY=/::add-mask::/p' .env
           php artisan migrate --no-interaction
       - name: Unit and service integration tests
         run: |
@@ -118,10 +120,16 @@ jobs:
           node-version: "24"
       - name: Build and start synthetic PostgreSQL stack
         run: |
+          set +x
+          app_key="$(openssl rand -base64 32)"
+          service_token="$(openssl rand -hex 32)"
+          db_password="$(openssl rand -hex 32)"
+          # Send masks to the runner before exporting values to subsequent steps.
+          printf '::add-mask::%s\n' "base64:$app_key" "$app_key" "$service_token" "$db_password"
           {
-            printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)"
-            printf 'AI_SERVICE_TOKEN=%s\n' "$(openssl rand -hex 32)"
-            printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)"
+            printf 'APP_KEY=base64:%s\n' "$app_key"
+            printf 'AI_SERVICE_TOKEN=%s\n' "$service_token"
+            printf 'POSTGRES_PASSWORD=%s\n' "$db_password"
           } >> "$GITHUB_ENV"
       - name: Verify Compose, isolated parser, and workspace permissions
         run: |
@@ -198,8 +206,10 @@ jobs:
       - name: Verify PostgreSQL authorization and overlapping transactions
         run: |
           python scripts/configure_local.py
+          sed -n 's/^AI_SERVICE_TOKEN=/::add-mask::/p' backend/.env
           cd backend
           php artisan key:generate --no-interaction
+          sed -n 's/^APP_KEY=/::add-mask::/p' .env
           php vendor/phpunit/phpunit/phpunit --fail-on-skipped
       - name: Verify PostgreSQL vector persistence, leasing and import
         env:

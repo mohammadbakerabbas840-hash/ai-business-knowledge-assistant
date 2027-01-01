@@ -18,6 +18,7 @@ const calculationBatch = process.argv.includes('--spreadsheet-calcs-a') ? 'a'
 const verifyWorkbook = process.argv.includes('--spreadsheet-compare');
 const verifySpreadsheet = process.argv.includes('--spreadsheet') || calculationBatch !== null || verifyWorkbook;
 const verifyAuth = process.argv.includes('--auth');
+const syntheticScreening = process.env.DOCUMENT_SCREENING_MODE === 'synthetic-local';
 const verifyComposer = process.argv.includes('--composer');
 const verifyModels = process.argv.includes('--models');
 const probeOldModelCatalog = process.argv.includes('--model-catalog-baseline');
@@ -127,6 +128,10 @@ try {
     while (performance.now() < deadline) {
       const state = await send('/documents/' + document.id, { headers });
       if (state.status === 'ready') {
+        if (${verifyAuth} && (state.screening_state !== ${JSON.stringify(syntheticScreening ? 'unverified' : 'clean')} ||
+            state.screening_eligible !== true)) {
+          throw new Error('Ready document does not match the expected screening policy');
+        }
         sessionStorage.setItem('knowledge-token', account.token);
         if (${verifyWorkbook}) {
           const workbook = new FormData();
@@ -1148,7 +1153,9 @@ try {
     await setLanguage('ar');
     assert.equal(await evaluate('document.documentElement.dir'), 'rtl');
     assert.equal(await evaluate(`document.querySelector('#workspace-heading').textContent`), 'المستندات');
-    await waitFor(`document.querySelector('.document .status.ready')?.textContent === 'جاهز'`, 'Document status is untranslated');
+    const expectedReady = syntheticScreening ? 'جاهز للاختبار ببيانات اصطناعية (غير مفحوص)' : 'جاهز';
+    await waitFor(`document.querySelector('.document .status.ready')?.textContent === ${JSON.stringify(expectedReady)}`,
+      'Arabic document status does not match the screening policy');
     await waitFor(`[...document.querySelectorAll('button')].some(el => el.textContent === 'معاينة المستند')`,
       'The document preview action is unavailable in the Arabic shell');
     await evaluate(`[...document.querySelectorAll('button')].find(el => el.textContent === 'معاينة المستند').click()`);
