@@ -78,8 +78,34 @@ jobs:
           (cd backend && exec php artisan queue:work --timeout=330 --tries=1) &
           (cd frontend && exec npm run start) &
           trap 'jobs -pr | xargs -r kill' EXIT
+          # Docker may accept TCP and reset the first read before Uvicorn binds.
+          # Only poll these fixed loopback URLs. Never print response bodies or headers.
           for url in http://127.0.0.1:8001/health http://127.0.0.1:8000/up http://127.0.0.1:3000; do
-            curl --fail --silent --retry 15 --retry-connrefused --retry-delay 2 "$url" >/dev/null
+            deadline=$((SECONDS + 30))
+            attempt=0
+            while true; do
+              remaining=$((deadline - SECONDS))
+              if (( remaining <= 0 )); then
+                echo "::error::Startup deadline exceeded for $url"
+                exit 1
+              fi
+              attempt=$((attempt + 1))
+              rc=0
+              status=$(curl --disable --silent --noproxy '*' --connect-timeout 2 \
+                --max-time "$((remaining < 3 ? remaining : 3))" \
+                --output /dev/null --write-out '%{http_code}' "$url") || rc=$?
+              echo "Startup $url attempt=$attempt curl=$rc http=$status"
+              case "$rc:$status" in
+                0:200) break ;;
+                7:*|28:*|52:*|56:*|0:408|0:429|0:500|0:502|0:503|0:504) ;;
+                *) echo "::error::Unexpected startup result for $url"; exit 1 ;;
+              esac
+              if (( SECONDS + 2 >= deadline )); then
+                echo "::error::Startup retry budget exhausted for $url"
+                exit 1
+              fi
+              sleep 2
+            done
           done
           (cd ai-service && python readiness_probe.py)
           python scripts/evaluate.py
